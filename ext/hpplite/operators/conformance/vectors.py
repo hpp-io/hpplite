@@ -110,9 +110,14 @@ def generate():
                                           (1000, 1000, 0.0),
                                           # the -1e-9 decides: 55.00000000000001 in doubles (#193)
                                           (52428800, 10, 1.1))]
-    v["relayPrices"] = [{"gas": g, "feeWei": f, "margin": m, "ethUsd": e, "minFee": mf, "amount": relay.call_price(g, f, m, e, mf)}
-                        for g, f, m, e, mf in ((73500, 10000000, 0.2, 3000.0, 100), (3430000, 10000000, 0.2, 3000.0, 100),
-                                               (100000, 1000000000, 0.2, 30.0, 100), (21000, 1, 0.0, 3000.0, 0))]
+    # l1Wei: an OP Stack chain's L1 data fee (#433), 0 where the chain has none; the last two are Base Sepolia's batch 6
+    # and an anchor-sized call, measured 2026-12-17 (#431)
+    v["relayPrices"] = [{"gas": g, "feeWei": f, "l1Wei": l1, "margin": m, "ethUsd": e, "minFee": mf,
+                         "amount": relay.call_price(g, f, m, e, mf, l1)}
+                        for g, f, l1, m, e, mf in ((73500, 10000000, 0, 0.2, 3000.0, 100), (3430000, 10000000, 0, 0.2, 3000.0, 100),
+                                                   (100000, 1000000000, 0, 0.2, 30.0, 100), (21000, 1, 0, 0.0, 3000.0, 0),
+                                                   (4883740, 6600000, 5684910826664, 0.0, 2100.0, 100),
+                                                   (75000, 6000000, 1509368325, 0.0, 2100.0, 1))]
     qk = relay.quote_key(key(2))
     v["relayQuotes"] = {"relayKey": KEYS[2], "quoteKey": "0x" + qk.hex(), "quotes": [
         {"chainId": 181228, "to": "0x" + "Ab" * 20, "data": d, "amount": a, "gas": g, "until": u,

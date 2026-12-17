@@ -61,10 +61,19 @@ token is honoured at the credit units its amount was converted from.
 
 ## The price and the quote
 
-The `402` quotes the call's estimated gas at the current fee, plus the
-relay's margin, converted to the asset's atomic units, at least its minimum
-fee: `max(ceil(gas × fee × (1 + margin) × ethUsd × 10^6 / 10^18), minFee)`
+The `402` quotes the call's estimated gas at the current fee and the
+chain's L1 data fee, plus the relay's margin, converted to the asset's
+atomic units, at least its minimum fee:
+`max(ceil((gas × fee + l1) × (1 + margin) × ethUsd × 10^6 / 10^18), minFee)`
 in IEEE doubles in that order (cases in `operators/conformance/vectors.json`).
+`l1` is the L1 data fee an OP Stack chain (Base, Base Sepolia) charges a
+transaction beside its gas (#433): in the quote, the chain's GasPriceOracle
+predeploy `0x420000000000000000000000000000000000000F` asked
+`getL1FeeUpperBound(n)` with `n` the calldata's length in bytes plus 100
+(an upper bound: the rest of an unsigned EIP-1559 transaction is less); a
+chain with no code there (HPP, Ethereum) answers nothing and `l1` is 0, and
+the price is what it was before #433. A relay that cannot read it quotes
+nothing (`503`), as when the estimate cannot be read.
 `gas` is the estimate itself; the headroom a transaction needs (the
 estimate × 1.25 + 10,000 in both relays) is its gas limit, not charged
 (#293). `ethUsd` is the operator's current price of ETH in USD, as
@@ -169,7 +178,8 @@ been quoted, before it is submitted, and given back when the transaction is
 refused, fails to be included or reverts: two calls at once never spend the
 same credit, and nothing is charged for a call that did not land. When it
 lands, the account keeps the price of the gas the call used - the same
-formula at the receipt's `gasUsed` and `effectiveGasPrice`, never more than
+formula at the receipt's `gasUsed` and `effectiveGasPrice`, with `l1` its
+`l1Fee` where the receipt has one (#433), never more than
 the quote - and is given back the rest; `charged` says what was kept (#294).
 A caller paying by x402 pays its quote: `exact` settles the signed amount. The price
 comes from the account's `credit` when that covers it. Otherwise the relay

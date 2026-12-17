@@ -430,6 +430,7 @@
    "ethUsd": 3000.0,
    "feeWei": 10000000,
    "gas": 73500,
+   "l1Wei": 0,
    "margin": 0.2,
    "minFee": 100
   },
@@ -438,6 +439,7 @@
    "ethUsd": 3000.0,
    "feeWei": 10000000,
    "gas": 3430000,
+   "l1Wei": 0,
    "margin": 0.2,
    "minFee": 100
   },
@@ -446,6 +448,7 @@
    "ethUsd": 30.0,
    "feeWei": 1000000000,
    "gas": 100000,
+   "l1Wei": 0,
    "margin": 0.2,
    "minFee": 100
   },
@@ -454,8 +457,27 @@
    "ethUsd": 3000.0,
    "feeWei": 1,
    "gas": 21000,
+   "l1Wei": 0,
    "margin": 0.0,
    "minFee": 0
+  },
+  {
+   "amount": 79627,
+   "ethUsd": 2100.0,
+   "feeWei": 6600000,
+   "gas": 4883740,
+   "l1Wei": 5684910826664,
+   "margin": 0.0,
+   "minFee": 100
+  },
+  {
+   "amount": 949,
+   "ethUsd": 2100.0,
+   "feeWei": 6000000,
+   "gas": 75000,
+   "l1Wei": 1509368325,
+   "margin": 0.0,
+   "minFee": 1
   }
  ],
  "relayQuotes": {

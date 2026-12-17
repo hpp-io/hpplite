@@ -81,9 +81,17 @@ def balance_usdc(addr):
     return int(call_view(USDC, "balanceOf(address)", addr), 16)
 
 
-def price_units(gas, fee, eth_usd, margin=0.2, min_fee=100):
-    """the protocol's price (doc/relay-protocol.md; relay.py's call_price), at the relay's default margin and minimum"""
-    return max(math.ceil(gas * fee * (1 + margin) * eth_usd * 1e6 / 1e18), min_fee)
+def price_units(gas, fee, eth_usd, margin=0.2, min_fee=100, l1=0):
+    """the protocol's price (doc/relay-protocol.md; relay.py's call_price), at the relay's default margin and minimum;
+    l1: an OP Stack chain's L1 data fee in wei (#433)"""
+    return max(math.ceil((gas * fee + l1) * (1 + margin) * eth_usd * 1e6 / 1e18), min_fee)
+
+
+GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000F"
+# a stand-in for an OP Stack chain's GasPriceOracle (#433): any call answers 10^15 (wei), the L1 data fee
+# PUSH7 10^15, PUSH1 0, MSTORE, PUSH1 32, PUSH1 0, RETURN
+ORACLE_CODE = "0x66038d7ea4c6800060005260206000f3"
+ORACLE_FEE = 10 ** 15
 
 
 def free_port():
@@ -299,6 +307,28 @@ def main():
         want = price_units(est, base + tip, 3000)
         check(st2 == 402 and int(offer2.get("amount", 0)) == want and offer2.get("extra", {}).get("quote", {}).get("gas") == int(est * 1.25) + 10000,
               "the quote at 3000: the estimate's price, %d units for %d gas (offered %s, quote gas %s)" % (want, est, offer2.get("amount"), offer2.get("extra", {}).get("quote", {}).get("gas")))
+        # an OP Stack chain's L1 data fee (#433): with a GasPriceOracle at the predeploy the quote carries its fee, and
+        # without one (anvil, HPP) it is what it was
+        def quote_now():
+            s_, h_, _ = buyer._request("POST", "/commit", cbody)
+            h_ = {k.upper(): v for k, v in h_.items()}.get("PAYMENT-REQUIRED", "")
+            return s_, (int(json.loads(base64.b64decode(h_))["accepts"][0]["amount"]) if h_ else 0)
+        chain.call("anvil_setCode", GAS_PRICE_ORACLE, ORACLE_CODE)
+        st3, with_l1 = quote_now()
+        chain.call("anvil_setCode", GAS_PRICE_ORACLE, "0x")
+        st4, without = quote_now()
+        want_l1 = price_units(est, base + tip, 3000, l1=ORACLE_FEE)
+        check(st3 == 402 and with_l1 == want_l1 and st4 == 402 and without == want,
+              "the quote on a chain with an L1 data fee of 10^15 wei: %d units (want %d); without the oracle again: %d (want %d)"
+              % (with_l1, want_l1, without, want))
+        import relay as reference
+        r_ = type("R", (), {"price": lambda self, g, f, l1=0: reference.call_price(g, f, 0.0, 2100.0, 1, l1)})()
+        rc_l1 = {"gasUsed": hex(4883740), "effectiveGasPrice": hex(6600000), "l1Fee": hex(5684910826664)}
+        rc_none = {"gasUsed": hex(4883740), "effectiveGasPrice": hex(6600000)}
+        got_l1, got_none = reference.receipt_price(r_, rc_l1), reference.receipt_price(r_, rc_none)
+        check(got_l1 == 79627 and got_none == 67689,
+              "a receipt's price takes its l1Fee (Base Sepolia's batch 6: %d units, want 79627) and without one is the gas alone (%d, want 67689)"
+              % (got_l1, got_none))
         forged = dict(offered, accepts=[dict(offered["accepts"][0], amount="1")])
         u0 = balance_usdc(wallet)
         st, _, _ = buyer._request("POST", "/commit", cbody, {"PAYMENT-SIGNATURE": buyer._payment(base64.b64encode(json.dumps(forged).encode()).decode())})

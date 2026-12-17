@@ -376,12 +376,21 @@ def quote_mac(key: bytes, chain_id, to, data, amount, gas, until) -> str:
     return hmac.new(key, msg.encode(), hashlib.sha256).hexdigest()
 
 
-def call_price(gas, fee, margin, eth_usd, min_fee) -> int:
-    """Atomic units (USDC.e: 6 decimals) for gas at fee wei, the margin on top, converted at eth_usd; at least min_fee.
-    The arithmetic in this order, in IEEE doubles, is the protocol's (doc/relay-protocol.md; the vectors, #189)"""
-    wei = gas * fee * (1 + margin)
+def call_price(gas, fee, margin, eth_usd, min_fee, l1=0) -> int:
+    """Atomic units (USDC.e: 6 decimals) for gas at fee wei and an L1 data fee of l1 wei (an OP Stack chain's, #433; 0
+    elsewhere), the margin on top, converted at eth_usd; at least min_fee. The arithmetic in this order, in IEEE
+    doubles, is the protocol's (doc/relay-protocol.md; the vectors, #189); with l1 0 it is the same as before #433"""
+    wei = (gas * fee + l1) * (1 + margin)
     units = math.ceil(wei * eth_usd * 1e6 / 1e18)
     return max(units, min_fee)
+
+GAS_PRICE_ORACLE = "0x420000000000000000000000000000000000000F"   # OP Stack's predeploy (Base, Base Sepolia), #433
+
+
+def receipt_price(r, rcpt):
+    """What a call that landed cost, as the protocol prices it: the receipt's gasUsed at its effectiveGasPrice and its
+    l1Fee where the chain charges one (#433)"""
+    return r.price(int(rcpt["gasUsed"], 16), int(rcpt.get("effectiveGasPrice") or "0x0", 16), int(rcpt.get("l1Fee") or "0x0", 16))
 
 # ============ The relay ============
 
@@ -500,8 +509,18 @@ class Relay:
             tip = 0
         return tip, 2 * base + tip, base + tip      # the tip, the cap the transaction carries, what it is expected to pay
 
-    def price(self, gas, fee):
-        return call_price(gas, fee, self.args.margin, self.args.eth_usd, self.args.min_fee)
+    def price(self, gas, fee, l1=0):
+        return call_price(gas, fee, self.args.margin, self.args.eth_usd, self.args.min_fee, l1)
+
+    def l1_fee(self, data):
+        """The quote's L1 data fee in wei (#433): an OP Stack chain's GasPriceOracle predeploy, its upper bound for an
+        unsigned transaction of the calldata's size and 100 bytes more (the rest of an EIP-1559 transaction is less).
+        An answer of nothing (no code there: HPP, Ethereum, anvil) is 0; a revert or a failure raises, as the RPC
+        failing does for the estimate"""
+        size = (len(data) - 2) // 2 + 100
+        out = self.chain.call("eth_call", {"to": GAS_PRICE_ORACLE, "data": "0x" + selector("getL1FeeUpperBound(uint256)")
+                                           + "%064x" % size}, "latest")
+        return int(out, 16) if out not in (None, "", "0x") else 0
 
     # --- doing it ---
     def submit(self, to, data, gas):
@@ -788,7 +807,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except RpcError as e:
                 return self.reply(422, {"error": "the call would revert: %s" % revert_reason(e), "call": name})
             est, gas = gas, int(gas * 1.25) + 10000              # headroom: the state moves between estimate and inclusion
-            quote = (r.price(est, r.fees()[2]), gas, now + 120)  # priced at the estimate; the headroom is the limit only (#293)
+            try:
+                l1 = r.l1_fee(data)                              # an OP Stack chain's L1 data fee (#433)
+            except Exception as e:
+                return self.reply(503, {"error": "the chain's L1 data fee cannot be read: %s" % e})
+            quote = (r.price(est, r.fees()[2], l1), gas, now + 120)  # priced at the estimate; the headroom is the limit only (#293)
         amount, gas, until = quote
         # a sponsored rollup (#276): its sponsor's account pays, taken before the call is sent and given back when it
         # does not land, and the caller is asked nothing; when the account cannot pay, the 402 says why and the caller
@@ -815,7 +838,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 tx = rcpt.get("transactionHash") if rcpt else None
                 return self.reply(409 if rcpt else 502, {"error": err or "the transaction reverted", "tx": tx, "call": name, "charged": False})
             # the account pays what the call used (#294): the quote was taken before, the rest is given back
-            used = min(amount, r.price(int(rcpt["gasUsed"], 16), int(rcpt.get("effectiveGasPrice") or "0x0", 16)))
+            used = min(amount, receipt_price(r, rcpt))
             if used < amount:
                 r.accounts.refund(rollup, sponsor, amount - used, uncount=False)
             if create:
