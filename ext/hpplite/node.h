@@ -128,6 +128,7 @@ typedef struct HppliteNode {
     int leaseHeldElsewhere;         /* The last look found another instance's lease (hpplite_status.state = waiting) */
     int lastFetchForeign;           /* The last fetch found a batch that fails our authentication */
     int failStreak;                 /* Consecutive flushes that did not reach L1 */
+    int cutSmaller;                 /* The RPC refused the last batch as too large and the cap was halved: cut again now (#436) */
     uint8_t *postedCopy;            /* The bytes of the batch being finalized (kept for a reorg, #49) */
     int wrongRollup;                /* The database's history is on another rollup: never post or replay */
     int64_t retryAt;                /* Timer does not retry before this (ms, monotonic) */

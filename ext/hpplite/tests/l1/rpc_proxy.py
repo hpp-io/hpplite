@@ -22,6 +22,11 @@ each line is key=value, missing keys are 0:
     logs_cut=3       an eth_getLogs over more than one block is answered
                      with its first logs_cut logs and no error (#411: an RPC
                      that cuts a long answer short); counted as "cut"
+    tx_max=6000      an eth_sendRawTransaction whose signed transaction is longer
+                     than this many bytes is answered as geth's txpool answers it
+                     ("oversized data: transaction size N, limit M") and not
+                     forwarded (#432: Base Sepolia's RPC, limit 131072); counted
+                     as "oversized"
     seed=1           the random stream (one per proxy start)
 
 When the mode changes, the first requests take each fault kind the mode
@@ -153,6 +158,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 count("refused")
                 self.reply(200, json.dumps({"jsonrpc": "2.0", "id": req.get("id"),
                                             "error": {"code": -32602, "message": "block range too large"}}).encode())
+                return
+        if method == "eth_sendRawTransaction" and mode.get("tx_max", 0) > 0:
+            try:
+                size = (len(req["params"][0]) - 2) // 2
+            except (KeyError, IndexError, TypeError):
+                size = 0
+            if size > mode["tx_max"]:
+                count("oversized")
+                self.reply(200, json.dumps({"jsonrpc": "2.0", "id": req.get("id"), "error": {"code": -32000,
+                    "message": "oversized data: transaction size %d, limit %d" % (size, int(mode["tx_max"]))}}).encode())
                 return
         if roll < mode.get("error", 0):
             count("errored")

@@ -12,6 +12,7 @@ a seed whose first rolls would all miss, and expects the kinds anyway.
 """
 import http.client
 import http.server
+import json
 import os
 import random
 import subprocess
@@ -93,6 +94,17 @@ def set_mode(mode_file, text):
     os.replace(tmp, mode_file)
 
 
+def send_raw(port, nbytes):
+    """An eth_sendRawTransaction of nbytes through the proxy: its JSON answer"""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=3.0)
+    try:
+        body = json.dumps({"jsonrpc": "2.0", "id": 7, "method": "eth_sendRawTransaction", "params": ["0x" + "ab" * nbytes]}).encode()
+        conn.request("POST", "/", body, {"Content-Type": "application/json"})
+        return json.loads(conn.getresponse().read())
+    finally:
+        conn.close()
+
+
 def main():
     failures = []
     up_port, px_port = free_port(), free_port()
@@ -132,6 +144,14 @@ def main():
             failures.append("the combined phase did not produce both a dropped answer and a timeout")
         if seen[:2] != ["dropped", "timeout"]:
             failures.append("the kinds are not taken in order at the start of the phase: %s" % seen[:2])
+
+        # 4. tx_max (#432): a signed transaction longer than the limit is answered as geth's txpool does, not forwarded
+        set_mode(mode_file, "tx_max=200\n")
+        big, small = send_raw(px_port, 201), send_raw(px_port, 200)
+        st = stats(mode_file)
+        print("  tx_max=200: 201 bytes -> %s; 200 bytes -> %s; oversized=%d" % (big.get("error", {}).get("message"), small.get("result"), st.get("oversized", 0)))
+        if big.get("error", {}).get("message") != "oversized data: transaction size 201, limit 200" or small.get("result") != "0x1" or st.get("oversized", 0) != 1:
+            failures.append("tx_max: the long transaction should be refused as oversized and the one at the limit forwarded")
 
         # 3. a healthy phase stays healthy
         set_mode(mode_file, "")

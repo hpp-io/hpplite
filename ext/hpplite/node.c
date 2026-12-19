@@ -3682,6 +3682,17 @@ static uint64_t node_flush_pages(HppliteNode *node, int *pMore, size_t maxBytes)
         ** commits back in the queue, then what the chain holds at our height,
         ** which the adoption rebuilds from them and compares */
         int adopted;
+        /* a batch the RPC refused as too large was never sent and never will be at that size (#436): the cap goes
+        ** below it, by half, and the flush cuts again at once - an RPC's limit below what the network's row or the
+        ** contract says (a provider's, a chain with no row) left a node that posted nothing again */
+        int oversized = !storedOnly && !zStoreWhy[0] && node->l1 && hpplite_l1_submit_was_oversized(node->l1) && payloadLen > 2048;
+        if (oversized) {
+            size_t cap = payloadLen / 2;
+            if (node->config.maxBatchBytes == 0 || cap < node->config.maxBatchBytes) node->config.maxBatchBytes = cap;
+            fprintf(stderr, "hpplite: the RPC refused page batch %llu as too large (%zu bytes): batches of at most %zu bytes from now on\n",
+                    (unsigned long long)height, payloadLen, node->config.maxBatchBytes);
+            node->cutSmaller = 1;
+        }
         hpplite_pagemode_failed(node->pm);
         adopted = node_adopt_existing(node);
         if (adopted == 1) { sqlite3_free(bytes); free(packed); free(sealed); free(framed); return height; }
@@ -3828,9 +3839,13 @@ static uint64_t node_flush_unlocked(HppliteNode *node) {
         if (rc == 2) return 0;           /* ours is on L1, waiting for the gate: nothing to post (#90) */
     }
 
-    /* One batch per call normally; several when the size limit splits them */
+    /* One batch per call normally; several when the size limit splits them, and again at once smaller when the RPC
+    ** refused one as too large (#436: a few times at most, each half the last) */
+    int cuts = 0;
     do {
         h = node_flush_one(node, &more);
+        if (h == 0 && node->cutSmaller && cuts++ < 6) { node->cutSmaller = 0; node->retryAt = 0; more = 1; continue; }
+        node->cutSmaller = 0;
         if (h == 0) break;
         height = h;
     } while (more);

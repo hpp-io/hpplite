@@ -4160,6 +4160,84 @@ static void test_stop_past_anchor(void) {
     PASS();
 }
 
+/* 78. A batch the RPC refuses as too large (#436): the node sent it again as it was, refused at every flush - on
+** anvil through the proxy with tx_max, hpplite-sequencer --once was refused twice (its flush and the close's) and
+** said "kept pending for the next run", and every later run would be the same. The node halves its cap below the
+** refused batch and cuts again in the same flush: the run sends everything and says so. */
+static void test_once_oversized(void) {
+    TEST("a batch the RPC refuses as too large is cut smaller and sent in the same flush: hpplite-sequencer --once sends everything, exit 0 with sent height (#436)");
+    static const char *OKEY = "0x7676767676767676767676767676767676767676767676767676767676767676";
+    static const char *modeFile = DIR "/proxy78.mode";
+    const char *bin = sidecar_bin();
+    char addr[48], cmd[700], out[8192], params[600], proxyRpc[64], line[600];
+    int pport, status = -1, code = -1, rc;
+    long oversized;
+    pid_t pid;
+    if (!bin || access(bin, X_OK) != 0) FAIL("hpplite-sequencer not beside hpplite-verify (HPPLITE_VERIFY_BIN)");
+    (void)!system("rm -rf " DIR "/once78* " DIR "/proxy78.mode*");
+    snprintf(cmd, sizeof cmd, "cast wallet address %s 2>/dev/null", OKEY);
+    if (run_cmd(cmd, out, sizeof out) != 0 || strncmp(out, "0x", 2) != 0) FAIL("cast wallet address");
+    snprintf(addr, sizeof addr, "%.42s", out);
+    snprintf(cmd, sizeof cmd, "cast rpc anvil_setBalance %s 0x21e19e0c9bab2400000 --rpc-url %s >/dev/null 2>&1", addr, RPC);
+    if (system(cmd) != 0) FAIL("fund the key");
+    /* the app's file: about 12 KB of rows that do not compress, three pages or more */
+    {
+        sqlite3 *app = NULL;
+        if (sqlite3_open(DIR "/once78_app.db", &app) != SQLITE_OK
+            || sqlite3_exec(app, "CREATE TABLE r(id INTEGER PRIMARY KEY, b BLOB);"
+                                 "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<12) INSERT INTO r(b) SELECT randomblob(1000) FROM n",
+                            NULL, NULL, NULL) != SQLITE_OK) { sqlite3_close(app); FAIL("the app's file"); }
+        sqlite3_close(app);
+    }
+    pport = test_free_port();
+    snprintf(proxyRpc, sizeof proxyRpc, "http://127.0.0.1:%d", pport);
+    set_proxy_mode(modeFile, "tx_max=8000\n");          /* half the batch fits, the whole does not */
+    if (start_proxy(pport, modeFile) != 0) { printf("SKIP (python3 or tests/l1/rpc_proxy.py not available) "); PASS(); return; }
+    snprintf(params, sizeof params, "rpc=%s&chainid=31337&factory=%s&privkey=%s&interval=0", proxyRpc, FACTORY, OKEY);
+    fflush(stdout); fflush(stderr);
+    pid = fork();
+    if (pid == 0) {
+        int fo = open(DIR "/once78.out", O_WRONLY | O_CREAT | O_TRUNC, 0644), fe = open(DIR "/once78.err", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fo >= 0) dup2(fo, 1);
+        if (fe >= 0) dup2(fe, 2);
+        setenv("HPPLITE_PARAMS", params, 1);
+        execl(bin, bin, "--once", "--from", DIR "/once78_app.db", DIR "/once78_copy.db", (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) { kill_proxy(); FAIL("fork"); }
+    for (int i = 0; i < 1200 && waitpid(pid, &status, WNOHANG) == 0; i++) usleep(100000);
+    if (waitpid(pid, &status, WNOHANG) == 0 && status == -1) { kill(pid, SIGKILL); waitpid(pid, &status, 0); }
+    code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    oversized = proxy_stat(modeFile, "oversized");
+    kill_proxy();
+    out[0] = 0;
+    {
+        FILE *f = fopen(DIR "/once78.out", "r");
+        size_t got = 0;
+        if (f) { while (got + 1 < sizeof out && fgets(out + got, (int)(sizeof out - got), f)) got = strlen(out); fclose(f); }
+    }
+    line[0] = 0;
+    {
+        FILE *f = fopen(DIR "/once78.err", "r");
+        char l[600];
+        if (f) { while (fgets(l, sizeof l, f)) if (strstr(l, "hpplite-sequencer:")) snprintf(line, sizeof line, "%s", l); fclose(f); }
+        line[strcspn(line, "\n")] = 0;
+    }
+    /* what the chain holds, read directly: the copy equals it when everything was sent */
+    {
+        char vparams[600], vout[8192] = "";
+        snprintf(vparams, sizeof vparams, "rpc=%s&chainid=31337&factory=%s&privkey=%s", RPC, FACTORY, OKEY);
+        rc = run_verify_with(vparams, "--db " DIR "/once78_copy.db", vout, sizeof vout);
+        printf("(oversized refusals %ld; exit %d; stdout '%.*s'; stderr '%s'; verify exit %d, %s) ", oversized, code,
+               (int)strcspn(out, "\n"), out, line, rc, strstr(vout, "equals the chain") ? "the copy equals the chain" : "the copy does not equal the chain");
+        if (oversized < 1) FAIL("the proxy refused no transaction as too large: the case was not made");
+        if (rc != 0 || !strstr(vout, "equals the chain")) FAILF("everything the run had should be on the chain\n%s", vout);
+    }
+    if (code != 0 || !strstr(out, "sent height")) FAIL("the run sent its writes (the chain holds them) but did not say so with exit 0 and 'sent height'");
+    if (strstr(line, "kept pending")) FAIL("the run said 'kept pending' for writes it sent");
+    PASS();
+}
+
 /* 74. What a rebuild asks the chain (#410): a batch inside an anchored range is at the store, and its place on the
 ** chain does not change once anchored. A rebuild asked the chain four times for every such batch - getDAState()
 ** before each of three lookups, and the range's log again for each batch of the range - so on a real chain the RPC
@@ -5437,6 +5515,7 @@ int main(void) {
     if (wanted(75)) test_index_walk_spans();
     if (wanted(76)) test_verify_list();
     if (wanted(77)) test_named_open_walks_once();
+    if (wanted(78)) test_once_oversized();
     if (wanted(54)) test_payment_on_chain_time();           /* last: the chain's clock stays ahead */     /* a measurement, minutes long: when named only */
     if (tests_passed == tests_run) remove_dir();           /* a failure leaves the files to look at */
     return test_report();

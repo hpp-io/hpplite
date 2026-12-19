@@ -573,8 +573,12 @@ most 32M gas (measured 2026-10-30; the block gas limit is 2^50, the
 per-transaction cap binds), which with the storage DA of rollups before
 version 8 meant ~44 KB. HPPLite knows both for HPP Sepolia (by chain id)
 and cuts batches at 40 KB; elsewhere set `maxtx=` (bytes) and `maxtxgas=`,
-or let it learn: a batch the RPC refuses as oversized, or whose gas estimate
-is over the cap, is never sent, and later batches are cut smaller. Bulk
+or let it learn: a batch the RPC refuses as oversized is cut again at half
+its size in the same flush, a few times at most, and the cap stays there,
+with one line on stderr: "hpplite: the RPC refused page batch N as too large
+(B bytes): batches of at most C bytes from now on" (#436; before, the same
+batch was sent again at every flush and refused). Base Sepolia's row cuts at
+120 KB, below its RPC's 131,072 bytes a transaction (#434). Bulk
 data costs ~0.00025 ETH per MB of sealed SQL at 0.01 gwei (was ~0.008).
 
 **The number of batches is the cost, not their size.** A batch costs ~46k
