@@ -482,6 +482,14 @@ static int once_main(const char *copy, const char *app) {
         sqlite3_close(src);
     }
     sqlite3_exec(db, "SELECT hpplite_flush()", NULL, NULL, NULL);
+    /* a flush the chain did not take is tried again before the run says so (#432): the close flushes what is pending
+    ** in any case, so a run that said "kept pending" and exited 1 could post it on its way out. Tried as the close
+    ** would, once, and again while a try gets further; what the run says is then what it did */
+    for (int tries = 0; tries < 4 && status_int(db, "pending") != 0; tries++) {
+        int h = status_int(db, "height"), p = status_int(db, "pending");
+        sqlite3_exec(db, "SELECT hpplite_flush()", NULL, NULL, NULL);
+        if (tries > 0 && status_int(db, "height") == h && status_int(db, "pending") == p) break;
+    }
     int after = status_int(db, "height"), pending = status_int(db, "pending");
     status_text(db, "last_error", why, sizeof why);
     if (pending != 0) {

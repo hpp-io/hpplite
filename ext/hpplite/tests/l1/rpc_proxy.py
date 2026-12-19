@@ -27,6 +27,12 @@ each line is key=value, missing keys are 0:
                      ("oversized data: transaction size N, limit M") and not
                      forwarded (#432: Base Sepolia's RPC, limit 131072); counted
                      as "oversized"
+    send_fail=1      the first this many eth_sendRawTransaction after the mode
+                     changes are answered with a JSON-RPC error and not
+                     forwarded (#432: a send refused once, the next one taken);
+                     counted as "send_refused"; with send_fail_min=2000 only
+                     transactions of at least that many bytes count (a batch,
+                     not a lease call)
     seed=1           the random stream (one per proxy start)
 
 When the mode changes, the first requests take each fault kind the mode
@@ -62,6 +68,7 @@ rng = None
 rng_seed = None
 mode_seen = None       # the mode the last request saw
 forced = []            # fault kinds still owed at the start of this mode
+sends_refused = [0]    # send_fail: the sends refused since the mode changed (#432)
 
 
 def read_mode():
@@ -131,6 +138,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if sig != mode_seen:
                 mode_seen = sig
                 forced = [k for k in ("error", "drop", "timeout") if mode.get(k, 0) > 0]
+                sends_refused[0] = 0
             roll = rng.random()
             if forced:
                 # the roll that lands in this kind's band, below
@@ -159,6 +167,16 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.reply(200, json.dumps({"jsonrpc": "2.0", "id": req.get("id"),
                                             "error": {"code": -32602, "message": "block range too large"}}).encode())
                 return
+        try:
+            raw_size = (len(req["params"][0]) - 2) // 2 if method == "eth_sendRawTransaction" else 0
+        except (KeyError, IndexError, TypeError):
+            raw_size = 0
+        if method == "eth_sendRawTransaction" and sends_refused[0] < mode.get("send_fail", 0) and raw_size >= mode.get("send_fail_min", 0):
+            sends_refused[0] += 1
+            count("send_refused")
+            self.reply(200, json.dumps({"jsonrpc": "2.0", "id": req.get("id"),
+                                        "error": {"code": -32000, "message": "send refused (rpc_proxy send_fail)"}}).encode())
+            return
         if method == "eth_sendRawTransaction" and mode.get("tx_max", 0) > 0:
             try:
                 size = (len(req["params"][0]) - 2) // 2

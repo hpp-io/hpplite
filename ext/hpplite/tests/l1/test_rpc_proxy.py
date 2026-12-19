@@ -153,6 +153,14 @@ def main():
         if big.get("error", {}).get("message") != "oversized data: transaction size 201, limit 200" or small.get("result") != "0x1" or st.get("oversized", 0) != 1:
             failures.append("tx_max: the long transaction should be refused as oversized and the one at the limit forwarded")
 
+        # 5. send_fail (#432): the first send after the mode changes is refused, the next forwarded
+        set_mode(mode_file, "send_fail=1\n")
+        first, second = send_raw(px_port, 10), send_raw(px_port, 10)
+        st = stats(mode_file)
+        print("  send_fail=1: first -> %s; second -> %s; send_refused=%d" % (first.get("error", {}).get("message"), second.get("result"), st.get("send_refused", 0)))
+        if "send refused" not in first.get("error", {}).get("message", "") or second.get("result") != "0x1" or st.get("send_refused", 0) != 1:
+            failures.append("send_fail: the first send should be refused and the second forwarded")
+
         # 3. a healthy phase stays healthy
         set_mode(mode_file, "")
         time.sleep(1.0)                                   # a held answer from phase 2 may still be in flight

@@ -4238,6 +4238,87 @@ static void test_once_oversized(void) {
     PASS();
 }
 
+/* hpplite-sequencer --once --from app copy, HPPLITE_PARAMS params: its exit; its stdout and its last
+** "hpplite-sequencer:" line on stderr in out and line */
+static int run_once_from(const char *bin, const char *params, const char *app, const char *copy, char *out, size_t on, char *line, size_t ln) {
+    int status = -1;
+    pid_t pid;
+    fflush(stdout); fflush(stderr);
+    pid = fork();
+    if (pid == 0) {
+        int fo = open(DIR "/once.out", O_WRONLY | O_CREAT | O_TRUNC, 0644), fe = open(DIR "/once.err", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fo >= 0) dup2(fo, 1);
+        if (fe >= 0) dup2(fe, 2);
+        setenv("HPPLITE_PARAMS", params, 1);
+        execl(bin, bin, "--once", "--from", app, copy, (char *)NULL);
+        _exit(127);
+    }
+    if (pid < 0) return -1;
+    for (int i = 0; i < 1200 && waitpid(pid, &status, WNOHANG) == 0; i++) usleep(100000);
+    if (status == -1 && waitpid(pid, &status, WNOHANG) == 0) { kill(pid, SIGKILL); waitpid(pid, &status, 0); }
+    out[0] = 0; line[0] = 0;
+    {
+        FILE *f = fopen(DIR "/once.out", "r");
+        size_t got = 0;
+        if (f) { while (got + 1 < on && fgets(out + got, (int)(on - got), f)) got = strlen(out); fclose(f); }
+        f = fopen(DIR "/once.err", "r");
+        char l[600];
+        if (f) { while (fgets(l, sizeof l, f)) if (strstr(l, "hpplite-sequencer:")) snprintf(line, ln, "%s", l); fclose(f); }
+        line[strcspn(line, "\n")] = 0;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+/* 79. hpplite-sequencer --once when its flush is refused and the close's is not (#432): the run said "kept pending for
+** the next run" and exited 1, then its close flushed again and the batch went out - the line and the exit said the
+** opposite of what the run did (seen on Base Sepolia, #431). Through the proxy, the first send refused: the run tries
+** again as the close would, and says what is true. */
+static void test_once_refused_then_taken(void) {
+    TEST("hpplite-sequencer --once: a send refused once and taken when tried again is sent by the run, exit 0 with sent height, not 'kept pending' and exit 1 (#432)");
+    static const char *OKEY = "0x7878787878787878787878787878787878787878787878787878787878787878";
+    static const char *modeFile = DIR "/proxy79.mode";
+    const char *bin = sidecar_bin();
+    char addr[48], cmd[700], out[8192], line[600], params[600], vparams[600], vout[8192] = "", proxyRpc[64];
+    int pport, code, rc;
+    long refused;
+    sqlite3 *app = NULL;
+    if (!bin || access(bin, X_OK) != 0) FAIL("hpplite-sequencer not beside hpplite-verify (HPPLITE_VERIFY_BIN)");
+    (void)!system("rm -rf " DIR "/once79* " DIR "/proxy79.mode*");
+    snprintf(cmd, sizeof cmd, "cast wallet address %s 2>/dev/null", OKEY);
+    if (run_cmd(cmd, out, sizeof out) != 0 || strncmp(out, "0x", 2) != 0) FAIL("cast wallet address");
+    snprintf(addr, sizeof addr, "%.42s", out);
+    snprintf(cmd, sizeof cmd, "cast rpc anvil_setBalance %s 0x21e19e0c9bab2400000 --rpc-url %s >/dev/null 2>&1", addr, RPC);
+    if (system(cmd) != 0) FAIL("fund the key");
+    if (sqlite3_open(DIR "/once79_app.db", &app) != SQLITE_OK
+        || sqlite3_exec(app, "CREATE TABLE r(id INTEGER PRIMARY KEY, v TEXT); INSERT INTO r(v) VALUES('one'),('two')", NULL, NULL, NULL) != SQLITE_OK) {
+        sqlite3_close(app); FAIL("the app's file");
+    }
+    sqlite3_close(app);
+    pport = test_free_port();
+    snprintf(proxyRpc, sizeof proxyRpc, "http://127.0.0.1:%d", pport);
+    set_proxy_mode(modeFile, "");
+    if (start_proxy(pport, modeFile) != 0) { printf("SKIP (python3 or tests/l1/rpc_proxy.py not available) "); PASS(); return; }
+    snprintf(params, sizeof params, "rpc=%s&chainid=31337&factory=%s&privkey=%s&interval=0", proxyRpc, FACTORY, OKEY);
+    code = run_once_from(bin, params, DIR "/once79_app.db", DIR "/once79_copy.db", out, sizeof out, line, sizeof line);
+    if (code != 0 || !strstr(out, "sent height")) { kill_proxy(); FAILF("the first run, no fault: exit %d, '%s' '%s'", code, out, line); }
+    /* the app writes again; the run's first send is refused, the next taken */
+    if (sqlite3_open(DIR "/once79_app.db", &app) != SQLITE_OK
+        || sqlite3_exec(app, "INSERT INTO r(v) VALUES(hex(randomblob(1500))),(hex(randomblob(1500)))", NULL, NULL, NULL) != SQLITE_OK) { sqlite3_close(app); kill_proxy(); FAIL("the app writes"); }
+    sqlite3_close(app);
+    set_proxy_mode(modeFile, "send_fail=1\nsend_fail_min=2000\n");     /* the batch's send, not the lease's */
+    code = run_once_from(bin, params, DIR "/once79_app.db", DIR "/once79_copy.db", out, sizeof out, line, sizeof line);
+    refused = proxy_stat(modeFile, "send_refused");
+    kill_proxy();
+    snprintf(vparams, sizeof vparams, "rpc=%s&chainid=31337&factory=%s&privkey=%s", RPC, FACTORY, OKEY);
+    rc = run_verify_with(vparams, "--db " DIR "/once79_copy.db", vout, sizeof vout);
+    printf("(sends refused %ld; exit %d; stdout '%.*s'; stderr '%s'; verify exit %d, %s) ", refused, code, (int)strcspn(out, "\n"), out, line, rc,
+           strstr(vout, "equals the chain") ? "the copy equals the chain" : "the copy does not equal the chain");
+    if (refused < 1) FAIL("the proxy refused no send: the case was not made");
+    if (rc != 0 || !strstr(vout, "equals the chain")) FAILF("the write should be on the chain after the run\n%s", vout);
+    if (code != 0 || !strstr(out, "sent height")) FAIL("the run's writes are on the chain, and it did not say so with exit 0 and 'sent height'");
+    if (strstr(line, "kept pending")) FAIL("the run said 'kept pending' for writes it sent");
+    PASS();
+}
+
 /* 74. What a rebuild asks the chain (#410): a batch inside an anchored range is at the store, and its place on the
 ** chain does not change once anchored. A rebuild asked the chain four times for every such batch - getDAState()
 ** before each of three lookups, and the range's log again for each batch of the range - so on a real chain the RPC
@@ -5516,6 +5597,7 @@ int main(void) {
     if (wanted(76)) test_verify_list();
     if (wanted(77)) test_named_open_walks_once();
     if (wanted(78)) test_once_oversized();
+    if (wanted(79)) test_once_refused_then_taken();
     if (wanted(54)) test_payment_on_chain_time();           /* last: the chain's clock stays ahead */     /* a measurement, minutes long: when named only */
     if (tests_passed == tests_run) remove_dir();           /* a failure leaves the files to look at */
     return test_report();

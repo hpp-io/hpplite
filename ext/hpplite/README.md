@@ -405,7 +405,9 @@ const db = new DatabaseSync("file:app.db?hpplite=on&l1=hpp-sepolia");
   no backup and sends no height. An app's file of fewer than two pages while
   the history has heights is refused. One line on stdout, `<copy>: sent height
   N` or `<copy>: unchanged at height N`, and exit 0; exit 1 with the reason on
-  stderr (what could not be sent waits in the copy for the next run); exit 3
+  stderr (what could not be sent waits in the copy for the next run: a send
+  the chain did not take is tried again first, as the close would, so exit 1
+  is what the run could not send, #432); exit 3
   when another process holds the copy. The close anchors what the run sent
   (`anchorclose=`, on by default). Up to one interval of writes is lost with
   the host.
