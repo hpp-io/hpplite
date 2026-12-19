@@ -116,6 +116,16 @@ static int take_duration(const char *name, const char *val, int *pMs) {
     else snprintf(gConfigError, sizeof(gConfigError), "%s=%.40s is not a duration: a whole number with ms, s, m, h or d (no unit: seconds), 0 for none", name, val);
     return 0;
 }
+/* An l1= that is no alias of this build, not local and not a file:// directory refuses the open (#435): ignored, it
+** left the node on the default chain, HPP Sepolia. The message names the ones this build knows */
+static void refuse_unknown_l1(const char *val) {
+    char known[256] = "";
+    size_t n = 0;
+    int i;
+    for (i = 0; HPPLITE_NETWORKS[i].alias && n < sizeof known; i++)
+        n += (size_t)snprintf(known + n, sizeof known - n, "%s, ", HPPLITE_NETWORKS[i].alias);
+    snprintf(gConfigError, sizeof(gConfigError), "l1=%.40s is not a network this build knows: %slocal, or file:///dir", val, known);
+}
 static void take_keep(const char *name, const char *val, int64_t *pSeconds) {
     int64_t k;
     if (!val || !val[0]) return;
@@ -457,6 +467,7 @@ int hpplite_config_load_uri(HppliteConfig *cfg, const char *uri) {
     if (get_uri_param(uri, HPPLITE_URI_L1, buf, sizeof(buf))) {
         const HppliteNetworkAlias *network = strcasecmp(buf, "local") == 0 ? NULL : hpplite_da_lookup_network(buf);
         if (strcasecmp(buf, "local") == 0) cfg->localOnly = 1;
+        else if (!network && strncmp(buf, "file://", 7) != 0) refuse_unknown_l1(buf);
         if (strncmp(buf, "file://", 7) == 0) {
             /* a directory is the chain and the rollup (#35): no contract, no factory, no wallet needed */
             free(cfg->rpcUrl);
@@ -631,6 +642,7 @@ int hpplite_config_load_sqlite_uri(HppliteConfig *cfg, const char *filename) {
         cfg->contractSource = 2;
     } else if (val && !cfg->localOnly) {
         uint64_t chainId = hpplite_da_resolve_alias(val);
+        if (chainId == 0) refuse_unknown_l1(val);
         if (chainId > 0) {
             cfg->chainId = chainId;
             cfg->chainIdSource = 2;

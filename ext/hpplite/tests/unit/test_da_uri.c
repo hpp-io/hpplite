@@ -320,6 +320,49 @@ static void test_base_sepolia(void) {
     PASS();
 }
 
+/* An l1= this build does not know refuses the open (#435): it was ignored, and the node ran on the default chain,
+** HPP Sepolia; the known names, local and a file:// directory are taken as before */
+static void test_unknown_l1(void) {
+    TEST("an l1= this build does not know refuses the open, naming the ones it knows (#435)");
+    static const char *bad[] = {"base-sepoila", "hpp_mainnet", "base"};
+    static const char *good[] = {"hpp-sepolia", "hpp-mainnet", "base-sepolia", "ethereum", "sepolia", "local", "file:///tmp/l1_known"};
+    char uri[256];
+    size_t i;
+    int failed = 0;
+    for (i = 0; i < sizeof bad / sizeof bad[0]; i++) {
+        snprintf(uri, sizeof uri, "hpplite://x?hpplite=1&l1=%s", bad[i]);
+        HppliteConfig *c = hpplite_config_load(uri);
+        const char *why = hpplite_config_error();
+        char want[64];
+        snprintf(want, sizeof want, "l1=%s is not a network", bad[i]);
+        printf("  l1=%s: %s\n", bad[i], why ? why : "taken");
+        if (!why || !strstr(why, want) || !strstr(why, "base-sepolia") || !strstr(why, "file://")) failed++;
+        if (c) hpplite_config_free(c);
+    }
+    for (i = 0; i < sizeof good / sizeof good[0]; i++) {
+        snprintf(uri, sizeof uri, "hpplite://x?hpplite=1&l1=%s", good[i]);
+        HppliteConfig *c = hpplite_config_load(uri);
+        const char *why = hpplite_config_error();
+        if (why) { printf("  l1=%s: %s\n", good[i], why); failed++; }
+        if (c) hpplite_config_free(c);
+    }
+    {   /* a file: URI, as an application opens it */
+        sqlite3 *db = NULL;
+        int rc = sqlite3_open_v2("file:l1_unknown.db?l1=base-sepoila", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_URI, NULL);
+        HppliteConfig *c = rc == SQLITE_OK ? hpplite_config_create() : NULL;
+        const char *why;
+        if (c) hpplite_config_load_sqlite_uri(c, sqlite3_db_filename(db, "main"));
+        why = hpplite_config_error();
+        printf("  file: URI l1=base-sepoila: %s\n", why ? why : "taken");
+        if (!why || !strstr(why, "l1=base-sepoila is not a network")) failed++;
+        if (c) hpplite_config_free(c);
+        sqlite3_close(db);
+        unlink("l1_unknown.db");
+    }
+    if (failed) { FAIL("an unknown l1= was taken, or a known one refused"); }
+    PASS();
+}
+
 /* store=on and relay=on take the network's canonical operators (#192): HPP Sepolia's; a URL given stays; a network
 ** with none is an error, not a node that quietly posts on chain */
 static void test_operators_on(void) {
@@ -588,6 +631,7 @@ int main(void) {
     test_alias_interval();
     test_operators_on();
     test_base_sepolia();
+    test_unknown_l1();
     test_keep_not_capped();
     test_relay_exact_only();
     test_fleet_gone();
