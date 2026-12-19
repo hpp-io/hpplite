@@ -29,6 +29,12 @@ const HppliteNetworkAlias HPPLITE_NETWORKS[] = {
     /* HPP Mainnet: the factory deployed 2026-11-19 (VERSION 10), the store and the relay of hpplite-operators#48 */
     {"hpp-mainnet", 190415, "https://mainnet.hpp.io", "0x76A2922e179c0F21B7e4eC1D0c43Fe1db753AFc4", 40000, 32000000, 30 * 60 * 1000,
      "https://store.hpplite.hpp.io", "https://relay.hpplite.hpp.io"},
+    /* Base Sepolia (#434, part of #431): the factory deployed 2026-12-17 (VERSION 10), measured there that day: a
+    ** batch of 121,882 bytes posted (4.9M gas, blocks hold 120M), the RPC refuses a transaction over 131,072 bytes
+    ** ("oversized data"), so 120,000 a batch; the gas cap is EIP-7825's 2^24, as Ethereum's (Base's own not measured).
+    ** 30 minutes as HPP until a Base cadence is chosen; no canonical store or relay yet */
+    {"base-sepolia", 84532, "https://sepolia.base.org", "0x439E1dafcA33BD60839bFB955fB22144Ba005bDF", 120000, 16777216, 30 * 60 * 1000,
+     NULL, NULL},
     {"ethereum",    1,      "https://eth.llamarpc.com", NULL, 20000, 16777216, 0, NULL, NULL},
     {"sepolia",     11155111, "https://sepolia.drpc.org", NULL, 20000, 16777216, 0, NULL, NULL},
     {NULL, 0, NULL, NULL, 0, 0, 0, NULL, NULL}

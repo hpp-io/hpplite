@@ -155,7 +155,11 @@ is chain id **190415**, RPC `https://mainnet.hpp.io`, explorer
 `https://sepolia.hpp.io`, explorer `https://sepolia-explorer.hpp.io`. The
 `hpp-mainnet` and `hpp-sepolia` aliases bake those in together with the
 factories below and the canonical store and relay of each network
-(`store=on`, `relay=on`). Any EVM chain works with `rpc=` plus
+(`store=on`, `relay=on`). Base Sepolia (chain id **84532**, RPC
+`https://sepolia.base.org`) has the alias `base-sepolia` with its factory
+below and the limits measured there (#434, part of #431); it has no canonical
+store or relay yet, so `store=on` and `relay=on` are refused there and the
+batches go on the chain. Any EVM chain works with `rpc=` plus
 `factory=` (or `contract=`) once the contracts in `contracts/` are deployed
 there. You need a funded wallet for gas; the integration runner derives a
 fresh test wallet from the key in `.env` for each run.
@@ -176,6 +180,12 @@ Deployed on **HPP Mainnet** (Chain ID: 190415, RPC: `https://mainnet.hpp.io`) si
 |----------|---------|-------------|
 | HPPLiteFactory | `0x76A2922e179c0F21B7e4eC1D0c43Fe1db753AFc4` | The same contracts as HPP Sepolia's factory (VERSION 10, DA version 3); built into the `hpp-mainnet` alias, with the mainnet store (`https://store.hpplite.hpp.io`) and relay (`https://relay.hpplite.hpp.io`) |
 
+Deployed on **Base Sepolia** (Chain ID: 84532, RPC: `https://sepolia.base.org`) since 2026-12-17 (#431):
+
+| Contract | Address | Description |
+|----------|---------|-------------|
+| HPPLiteFactory | `0x439E1dafcA33BD60839bFB955fB22144Ba005bDF` | Built into the `base-sepolia` alias; the same contracts as HPP Mainnet's factory (VERSION 10, DA version 3) |
+
 The factory addresses live in one place in code (`da_uri.c`, `HPPLITE_NETWORKS`); `ctest` fails if this README disagrees with either, or leaves one out (`tools/check_docs.sh`).
 
 ## URI Parameters
@@ -183,7 +193,7 @@ The factory addresses live in one place in code (`da_uri.c`, `HPPLITE_NETWORKS`)
 | Parameter | Required | Description |
 |-----------|----------|-------------|
 | `hpplite` | Yes | Set to `on` to enable |
-| `l1` | Yes* | Network alias (`hpp-sepolia`): sets `rpc` and `factory`. `file:///path`: a directory instead of a chain - lease, checkpoints and batches as files, no wallet needed (#35, see Stores and commitments). `local`: no chain, batches are finalized in the file and the history is kept nowhere (#38) |
+| `l1` | Yes* | Network alias (`hpp-sepolia`, `hpp-mainnet`, `base-sepolia`): sets `rpc` and `factory`. `file:///path`: a directory instead of a chain - lease, checkpoints and batches as files, no wallet needed (#35, see Stores and commitments). `local`: no chain, batches are finalized in the file and the history is kept nowhere (#38) |
 | `rpc` | Yes* | L1 RPC URL (if no `l1`) |
 | `factory` | Yes* | Factory contract address (if no `l1`) |
 | `contract` | No | The rollup to post on or read, by address: a rollup this key does not own (the sequencer the owner named, a verifier), or any rollup when the by-name lookup is not wanted. Wins over any factory set beside it - the alias's (`l1=hpp-sepolia`), `HPPLITE_FACTORY`, `factory=` (#271) - so an app on a platform's rollup never gets a rollup of its own |

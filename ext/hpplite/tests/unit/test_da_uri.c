@@ -294,6 +294,32 @@ static void test_alias_interval(void) {
     PASS();
 }
 
+/* Base Sepolia (#434, part of #431): the chain, its RPC, the factory deployed for #431 and the limits measured there
+** on 2026-12-17; no canonical operators yet, so store=on is refused as on a network with none */
+static void test_base_sepolia(void) {
+    TEST("base-sepolia: Base Sepolia's chain, RPC, factory and limits");
+    uint64_t id = hpplite_da_resolve_alias("base-sepolia");
+    const char *rpc = hpplite_da_get_rpc_url(84532), *factory = hpplite_da_get_factory(84532);
+    size_t bytes = hpplite_network_max_tx_bytes(84532);
+    uint64_t gas = hpplite_network_max_tx_gas(84532);
+    HppliteConfig *cfg = hpplite_config_load("hpplite://x?hpplite=1&l1=base-sepolia");
+    int ms = cfg ? cfg->batchIntervalMs : -1;
+    int chain = cfg ? (int)cfg->chainId : -1;
+    if (cfg) hpplite_config_free(cfg);
+    cfg = hpplite_config_load("hpplite://x?hpplite=1&l1=base-sepolia&store=on");
+    int refused = cfg && hpplite_config_resolve_operators(cfg) != 0 && hpplite_config_error() && strstr(hpplite_config_error(), "no canonical store");
+    if (cfg) hpplite_config_free(cfg);
+    printf("  base-sepolia: chain %llu (config %d), rpc %s, factory %s, %zu bytes, %llu gas, interval %d ms, store=on refused %d\n",
+           (unsigned long long)id, chain, rpc ? rpc : "-", factory ? factory : "-", bytes, (unsigned long long)gas, ms, refused);
+    if (id != 84532 || chain != 84532) { FAIL("base-sepolia should be chain 84532"); }
+    if (!rpc || strcmp(rpc, "https://sepolia.base.org") != 0) { FAIL("chain 84532's RPC should be https://sepolia.base.org"); }
+    if (!factory || strcasecmp(factory, "0x439E1dafcA33BD60839bFB955fB22144Ba005bDF") != 0) { FAIL("Base Sepolia's factory"); }
+    if (bytes != 120000 || gas != 16777216) { FAIL("Base Sepolia's limits: 120000 bytes a batch, 2^24 gas"); }
+    if (ms != 30 * 60 * 1000) { FAIL("Base Sepolia's batch interval: 30 minutes"); }
+    if (!refused) { FAIL("store=on on Base Sepolia, which has no canonical store yet, is refused"); }
+    PASS();
+}
+
 /* store=on and relay=on take the network's canonical operators (#192): HPP Sepolia's; a URL given stays; a network
 ** with none is an error, not a node that quietly posts on chain */
 static void test_operators_on(void) {
@@ -561,6 +587,7 @@ int main(void) {
     test_uri_parse_file();
     test_alias_interval();
     test_operators_on();
+    test_base_sepolia();
     test_keep_not_capped();
     test_relay_exact_only();
     test_fleet_gone();
