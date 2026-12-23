@@ -295,9 +295,9 @@ static void test_alias_interval(void) {
 }
 
 /* Base Sepolia (#434, part of #431): the chain, its RPC, the factory deployed for #431 and the limits measured there
-** on 2026-12-17; no canonical operators yet, so store=on is refused as on a network with none */
+** on 2026-12-17; store=on and relay=on are the operators live there since 2026-12-23 (#437) */
 static void test_base_sepolia(void) {
-    TEST("base-sepolia: Base Sepolia's chain, RPC, factory and limits");
+    TEST("base-sepolia: Base Sepolia's chain, RPC, factory, limits, store and relay");
     uint64_t id = hpplite_da_resolve_alias("base-sepolia");
     const char *rpc = hpplite_da_get_rpc_url(84532), *factory = hpplite_da_get_factory(84532);
     size_t bytes = hpplite_network_max_tx_bytes(84532);
@@ -306,17 +306,19 @@ static void test_base_sepolia(void) {
     int ms = cfg ? cfg->batchIntervalMs : -1;
     int chain = cfg ? (int)cfg->chainId : -1;
     if (cfg) hpplite_config_free(cfg);
-    cfg = hpplite_config_load("hpplite://x?hpplite=1&l1=base-sepolia&store=on");
-    int refused = cfg && hpplite_config_resolve_operators(cfg) != 0 && hpplite_config_error() && strstr(hpplite_config_error(), "no canonical store");
+    cfg = hpplite_config_load("hpplite://x?hpplite=1&l1=base-sepolia&store=on&relay=on");
+    int operators = cfg && hpplite_config_resolve_operators(cfg) == 0 && cfg->storeUrl && cfg->relayUrl
+        && strcmp(cfg->storeUrl, "https://store.base-sepolia.hpplite.hpp.io") == 0
+        && strcmp(cfg->relayUrl, "https://relay.base-sepolia.hpplite.hpp.io") == 0;
     if (cfg) hpplite_config_free(cfg);
-    printf("  base-sepolia: chain %llu (config %d), rpc %s, factory %s, %zu bytes, %llu gas, interval %d ms, store=on refused %d\n",
-           (unsigned long long)id, chain, rpc ? rpc : "-", factory ? factory : "-", bytes, (unsigned long long)gas, ms, refused);
+    printf("  base-sepolia: chain %llu (config %d), rpc %s, factory %s, %zu bytes, %llu gas, interval %d ms, store=on and relay=on taken %d\n",
+           (unsigned long long)id, chain, rpc ? rpc : "-", factory ? factory : "-", bytes, (unsigned long long)gas, ms, operators);
     if (id != 84532 || chain != 84532) { FAIL("base-sepolia should be chain 84532"); }
     if (!rpc || strcmp(rpc, "https://sepolia.base.org") != 0) { FAIL("chain 84532's RPC should be https://sepolia.base.org"); }
     if (!factory || strcasecmp(factory, "0x439E1dafcA33BD60839bFB955fB22144Ba005bDF") != 0) { FAIL("Base Sepolia's factory"); }
     if (bytes != 120000 || gas != 16777216) { FAIL("Base Sepolia's limits: 120000 bytes a batch, 2^24 gas"); }
     if (ms != 30 * 60 * 1000) { FAIL("Base Sepolia's batch interval: 30 minutes"); }
-    if (!refused) { FAIL("store=on on Base Sepolia, which has no canonical store yet, is refused"); }
+    if (!operators) { FAIL("store=on and relay=on on Base Sepolia are its canonical store and relay"); }
     PASS();
 }
 
