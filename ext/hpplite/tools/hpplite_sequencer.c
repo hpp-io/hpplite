@@ -589,9 +589,9 @@ int main(int argc, char **argv) {
         if (pending > 0 && height == lastHeight) stuckFor++;
         else { stuckFor = 0; stuckSaid = 0; lastHeight = height; }
         if (stuckFor >= stuckAfter && !stuckSaid) {
-            fprintf(stderr, "hpplite-sequencer: %s pending %d for %d s, nothing posted: %s\n", argv[1], pending, stuckFor,
-                    err[0] ? err : "the node gave no reason (state %s)");
-            if (!err[0]) fprintf(stderr, "hpplite-sequencer: %s state %s\n", argv[1], state);
+            char none[80];
+            snprintf(none, sizeof none, "the node gave no reason (state %s)", state);
+            fprintf(stderr, "hpplite-sequencer: %s pending %d for %d s, nothing posted: %s\n", argv[1], pending, stuckFor, err[0] ? err : none);
             stuckSaid = 1;
         }
         fflush(stderr);

@@ -35,6 +35,22 @@ kill -0 "$pid" 2>/dev/null || { wait "$pid"; rc=$?; pid=; fail "SIGUSR2 ended th
 grep -q "hpplite-sequencer: $d/app.db not anchored: this node keeps no batches at a store" "$d/err" || fail "SIGUSR2 was not answered with why nothing is anchored"
 kill -TERM "$pid"; wait "$pid"; pid=
 
+# commits that wait with no error, for the interval alone: the line gives the node's state (#441)
+mkdir "$d/wait"
+: >"$d/out"; : >"$d/err"
+( unset HPPLITE_STORE_FALLBACK
+  HPPLITE_PARAMS="l1=file://$d/wait/chain&interval=12s&datadir=$d/wait&privkey=0x0404040404040404040404040404040404040404040404040404040404040404" \
+    exec "$bin" "$d/wait/app.db" >"$d/out" 2>"$d/err" ) &
+pid=$!
+i=0
+while [ $i -lt 150 ] && ! grep -q "synced height" "$d/out" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+grep -q "synced height" "$d/out" || fail "no 'synced height' line (interval=12s)"
+sqlite3 "$d/wait/app.db" "CREATE TABLE t(x); INSERT INTO t VALUES(1)" || fail "a plain connection's write (interval=12s)"
+i=0
+while [ $i -lt 300 ] && ! grep -q "hpplite-sequencer: $d/wait/app.db pending [1-9][0-9]* for [0-9]* s, nothing posted: " "$d/err" 2>/dev/null; do sleep 0.1; i=$((i + 1)); done
+grep -q "nothing posted: the node gave no reason (state [a-z][a-z_ ]*)$" "$d/err" || fail "the stuck line with no error should give the node's state"
+kill -TERM "$pid"; wait "$pid"; pid=
+
 # SIGUSR1 while the open has not returned (#383): the handler was installed after it, and the signal's default ended
 # the process (exit 158) - a supervisor asking "what are you doing?" of a sequencer slow to start killed it. Here the
 # open waits on a store that accepts and does not answer; the question is kept and answered once the open returned.
