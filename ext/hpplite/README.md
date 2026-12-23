@@ -1459,7 +1459,7 @@ compiles the examples CI compiles (#261).
 
 - **The funding wallet pays the relay too (#371).** A node paid its store from the funding wallet derived from its key and its relay from the key's own wallet: two balances, and nothing said which was asked. The token now goes on one wallet, the funding wallet (`store_funder`; `relay_payer` in `hpplite_status` names the wallet the relay's payments are asked of).
   - A node with the token on its key's own wallet keeps running: that wallet is asked when the relay refuses the funding wallet's payment, the node says on stderr which wallet paid instead, and asks it first from then on. Move the token to the funding wallet when convenient.
-  - Where neither wallet pays, the refusal names the funding wallet first and says the key's own was asked too. With `funder=` the key's own wallet pays a relay, as before.
+  - Where neither wallet pays, the refusal names the funding wallet first and says the key's own was asked too. On a sponsored rollup it begins with the sponsor and why its account does not cover the call (#439). With `funder=` the key's own wallet pays a relay, as before.
   - Checked on HPP Sepolia: a key whose own wallet holds nothing created its rollup, took the lease, wrote to the store and anchored, the funding wallet paying both; a key with USDC.e on its own wallet alone still paid the relay, and said so.
 - No protocol or format changes; the relays are unchanged. The protocol text now says that a payment's payer need not be the call's signer.
 

@@ -103,7 +103,7 @@ struct HppliteStore {
     uint64_t pricePerWrite;
     int64_t coveredUntil;           /* from the last statement or bucket read; -1: not known */
     char bucketState[16];
-    char error[400];
+    char error[640];
     char paidBy[128];               /* who signed the last payment and in what: said when the service refuses it (#372) */
     int payOwn;                     /* a relay's payments are signed by the node key's own wallet: it paid where the funding wallet was refused (#371) */
     int noFund;                     /* funder= (#272): this node has no funding wallet, and its relay is paid by the key's own */
@@ -1820,11 +1820,21 @@ static int protocolOk(HppliteStore *s) {
 ** the payment is asked once more with the node's other wallet signing (#371): the funding wallet pays a relay as it
 ** pays the store, and a node whose token is on its key's own wallet - what paid a relay before - still pays. A relay
 ** verifies a payment before it sends anything, so a refused one has moved nothing. The wallet that paid is asked
-** first from then on, and the change is said. */
+** first from then on, and the change is said. A 402 that names a sponsor (#276) is one its account did not cover:
+** when no payment goes through, the error names that sponsor and why before the node's own wallets (#439) */
 static long paidPost(HppliteStore *s, const char *path, const uint8_t *body, size_t len, const char *zHeader, Buf *out) {
-    char *zRequired = NULL, *zResponse = NULL, first[sizeof s->error] = "", why[104] = "", why2[64] = "";
+    char *zRequired = NULL, *zResponse = NULL, first[sizeof s->error] = "", why[104] = "", why2[64] = "", sponsor[240] = "";
     long status = storeRequest(s, "POST", path, body, len, zHeader, out, &zRequired, NULL);
     int other = 0;                                      /* the second wallet is being asked */
+    if (status == 402 && zRequired && s->isRelay) {
+        size_t n = 0;
+        unsigned char *j = b64decode(zRequired, &n);
+        cJSON *r = j ? cJSON_Parse((const char *)j) : NULL, *sp = r ? cJSON_GetObjectItem(r, "sponsor") : NULL;
+        const char *funder = jstr(sp, "funder"), *reason = jstr(sp, "why");
+        if (funder) snprintf(sponsor, sizeof sponsor, "the rollup's sponsor %.42s does not cover it: %.150s", funder, reason ? reason : "no reason given");
+        cJSON_Delete(r);
+        free(j);
+    }
     while (status == 402 && zRequired) {
         uint64_t amount = 0;
         char *zPay = storePay(s, zRequired, &amount), *zAgain = NULL;
@@ -1877,6 +1887,10 @@ static long paidPost(HppliteStore *s, const char *path, const uint8_t *body, siz
         s->payOwn = !s->payOwn;
         if (why2[0]) snprintf(s->error, sizeof s->error, "%s; %s %s was asked too (%s)", first, s->payOwn ? "the funding wallet" : "the node key's own wallet", a, why2);
         else snprintf(s->error, sizeof s->error, "%s", first);
+    }
+    if (status == 402 && sponsor[0]) {
+        snprintf(first, sizeof first, "%s", s->error);
+        snprintf(s->error, sizeof s->error, "%s; %.390s", sponsor, first);
     }
     sqlite3_free(zRequired);
     sqlite3_free(zResponse);

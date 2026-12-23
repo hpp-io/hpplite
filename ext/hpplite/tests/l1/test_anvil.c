@@ -2859,13 +2859,15 @@ static void test_owner_binds_alone(void) {
 
 /* #276: a treasury (USDC.e, no ETH) sponsors the app's rollup at the relay; the app's key holds nothing at all and its
 ** claim goes through the relay with no payment asked. Red before: the relay answered 402, the app had nothing to pay
-** with, no lease. */
+** with, no lease. First with a treasury whose wallet is empty (#439): the app's refusal names that sponsor and why it
+** cannot pay. Red before: it named the app's own wallets alone. */
 static void test_sponsored_relay(void) {
     TEST("relay accounts (#276): the treasury's permit and sponsorship at the relay; an app key with no ETH and no USDC.e claims through the relay, charged to the treasury");
     const char *svc = getenv("HPPLITE_PIN_SERVICE"), *usdc = getenv("HPPLITE_ANVIL_USDC");
     static const char *APPKEY = "0x5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d5d";
     static const char *TKEY = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";   /* the treasury: USDC.e, no ETH */
-    char appAddr[48], tre[48], cmd[1600], out[4000], contract[80], extra[400], sql[300];
+    static const char *EKEY = "0x5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5f";   /* a treasury with an empty wallet */
+    char appAddr[48], tre[48], empty[48], cmd[1600], out[4000], contract[80], extra[400], sql[300], refused[1200] = "";
     int sport = test_free_port(), rport = test_free_port();
     pid_t store, relay;
     FILE *f;
@@ -2881,6 +2883,13 @@ static void test_sponsored_relay(void) {
     snprintf(cmd, sizeof cmd, "cast send --rpc-url %s --private-key %s %s 'transfer(address,uint256)' %s 5000000 >/dev/null 2>&1", RPC, KEY0, usdc, tre);
     if (system(cmd) != 0) FAIL("fund the treasury with MockUSDC");
     if (eth_balance_of(appAddr) != 0 || eth_balance_of(tre) != 0) FAIL("the app's key and the treasury should hold no ETH");
+    snprintf(cmd, sizeof cmd, "cast wallet address %s 2>/dev/null", EKEY);
+    if (run_cmd(cmd, out, sizeof out) != 0 || strncmp(out, "0x", 2) != 0) FAIL("cast wallet address");
+    snprintf(empty, sizeof empty, "%.42s", out);
+    for (char *p = empty; *p; p++) if (*p >= 'A' && *p <= 'F') *p += 32;
+    f = fopen(DIR "/empty_treasury.key", "w");
+    if (!f) FAIL("the empty treasury's key file");
+    fprintf(f, "%s\n", EKEY); fclose(f);
     f = fopen(DIR "/treasury.key", "w");
     if (!f) FAIL("the treasury's key file");
     fprintf(f, "%s\n", TKEY); fclose(f);
@@ -2901,6 +2910,27 @@ static void test_sponsored_relay(void) {
     relay = start_relay(svc, usdc, rport);
 #define SP_CLEANUP() do { if (relay > 0) { kill(relay, SIGTERM); waitpid(relay, NULL, 0); } kill(store, SIGTERM); waitpid(store, NULL, 0); unsetenv("HPPLITE_STORE_VALID_FOR"); } while (0)
     if (relay < 0) { SP_CLEANUP(); FAIL("the relay did not come up (see relay.log)"); }
+    /* a sponsor that cannot pay (#439): its permit is at the relay, its wallet holds nothing */
+    snprintf(cmd, sizeof cmd, "python3 -I %s/../relay/sponsor.py http://127.0.0.1:%d --key-file " DIR "/empty_treasury.key permit 5000000", svc, rport);
+    if (run_cmd(cmd, out, sizeof out) != 0) { printf("(%s) ", out); SP_CLEANUP(); FAIL("the empty treasury's permit at the relay"); }
+    snprintf(cmd, sizeof cmd, "python3 -I %s/../relay/sponsor.py http://127.0.0.1:%d --key-file " DIR "/empty_treasury.key --rollup-key-file " DIR "/sp_owner.key sponsor %s",
+             svc, rport, contract);
+    if (run_cmd(cmd, out, sizeof out) != 0 || !strstr(out, "\"sponsored\"")) { printf("(%s) ", out); SP_CLEANUP(); FAIL("the empty treasury's sponsorship"); }
+    snprintf(extra, sizeof extra, "&contract=%s&store=http://127.0.0.1:%d&relay=http://127.0.0.1:%d&anchor=0", contract, sport, rport);
+    {
+        int saved = dup(2), fd = open(DIR "/sp_empty.err", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        fflush(stderr); dup2(fd, 2); close(fd);
+        sqlite3 *app = open_db("sp_app.db", APPKEY, extra);
+        if (app) sqlite3_close(app);
+        fflush(stderr); dup2(saved, 2); close(saved);
+        f = fopen(DIR "/sp_empty.err", "r");
+        if (f) { size_t got = fread(refused, 1, sizeof refused - 1, f); refused[got] = 0; fclose(f); }
+        refused[strcspn(refused, "\n")] = 0;
+        printf("(an empty sponsor: %s) ", refused);
+        if (!strstr(refused, empty) || !strstr(refused, "the pull was refused")) { SP_CLEANUP(); FAIL("the refusal should name the sponsor and why it cannot pay"); }
+    }
+    (void)!system("rm -f " DIR "/sp_app.db* 2>/dev/null");
+    usleep(1100000);                                       /* a sponsorship is newer than the last taken, in whole seconds */
     /* the treasury's control plane: a permit at the relay, the rollup sponsored (operators/relay/sponsor.py) */
     snprintf(cmd, sizeof cmd, "python3 -I %s/../relay/sponsor.py http://127.0.0.1:%d --key-file " DIR "/treasury.key permit 5000000", svc, rport);
     if (run_cmd(cmd, out, sizeof out) != 0 || !strstr(out, "\"permit\"")) { printf("(%s) ", out); SP_CLEANUP(); FAIL("the treasury's permit at the relay"); }
