@@ -428,6 +428,18 @@ def main():
               "an x402 top-up of 1 USDC.e credits the payer's account (%s %s)" % (st, body))
         st, body = post_raw(url + "/account/%s/pay?amount=5" % wallet.lower(), {})
         check(st == 400 and body.get("minPull") == 1_000_000, "a top-up below minPull: 400 (%s)" % st)
+        # a sponsor with no permit (#440): its call is refused, and its account says uncovered and why until it is topped up
+        stranger = eth.address(bytes.fromhex(open(skeyfile).read().strip().removeprefix("0x"))).lower()
+        rc, out = tool("sponsor", rollup, key=skeyfile, rollup_key=wkeyfile)
+        check(rc == 0 and out.get("funder") == stranger, "a sponsor that gave no permit takes the rollup (%s)" % out)
+        st, body = post_raw(url + "/commit", {"to": rollup, "data": encode("renewLeaseFor(bytes32,uint256,uint256,bytes)", instance, 7, deadline, lease("renew", 7))})
+        rc, out = tool("account", key=skeyfile)
+        check(st == 402 and out.get("state") == "uncovered" and "no permit" in out.get("why", ""),
+              "a sponsor with no permit: 402, and its account is uncovered with why (%s, %s, %r)" % (st, out.get("state"), out.get("why")))
+        st, body, settlement = buyer.call("POST", "/account/%s/pay?amount=1000000" % stranger, b"")
+        check(st == 200 and body.get("state") == "covered" and body.get("why") == "", "topped up: covered again (%s %s)" % (st, body))
+        rc, out = tool("release", rollup, key=skeyfile)
+        check(rc == 0 and out.get("state") == "released", "and it releases the rollup (%s)" % out)
         check(balance_eth(treasury) == 0, "the treasury holds no ETH")
         # 8b. a creation paid by the treasury (#376): a key that holds nothing creates its rollup through the relay,
         # charged to the treasury's account, and the rollup is the treasury's from its first call; one message, one

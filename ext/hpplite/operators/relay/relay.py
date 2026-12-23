@@ -243,6 +243,7 @@ class Accounts:
             if why:
                 return why
         a["credit"] -= amount
+        a["why"] = ""
         self._save("a", funder, a)
         return None
 
@@ -299,7 +300,10 @@ class Accounts:
         land) does not"""
         p = a.get("permit")
         if not p or int(p["deadline"]) <= now:
-            return "the sponsor's account holds %d and has no permit to pull from" % a["credit"]
+            # said in the account (#440), but not marked uncovered: the next call asks again, since the credit may be
+            # short only while another call's quote is out
+            a["why"] = "the sponsor's account holds %d and has no permit to pull from" % a["credit"]
+            return a["why"]
         pull = max(self.min_pull, amount - a["credit"])
         asset, token = self.asset_of(a), self.token_of(a)
         tokens = to_amount(asset, pull)         # the pull in the permit's token, rounded up (#361)
@@ -339,7 +343,7 @@ class Accounts:
         p = a.get("permit")
         return {"funder": a["funder"], "credit": a["credit"], "asset": asset, "balance": amt(bal), "allowance": amt(allow), "permitNonce": nonce,
                 "permit": {"value": amt(p["value"]), "deadline": p["deadline"], "sent": a.get("permitSent", False), "asset": asset} if p else None,
-                "rollups": self.rollups_of(funder), "state": "uncovered" if a.get("uncovered") else "covered", "why": a.get("why", "")}
+                "rollups": self.rollups_of(funder), "state": "uncovered" if a.get("why") else "covered", "why": a.get("why", "")}
 
     def view_sponsor(self, rollup):
         s = self._load("s", rollup)

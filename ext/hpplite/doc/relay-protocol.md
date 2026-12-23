@@ -187,10 +187,14 @@ first pulls from the funder: when the token's allowance to `spender` is
 short it sends the permit it holds, then `transferFrom` to `payTo`, both by
 the relay's own key and simulated first so a refusal costs no gas; it pulls
 at least `minPull` and the rest stays as credit for the next calls. A pull
-the chain refuses (no permit, a spent or expired one, no balance) leaves
+the chain refuses (a spent or refused permit, no balance) leaves
 the account `state: uncovered` with `why`, and the rollup's calls get their
 `402` until a new permit or a top-up; the relay never fronts a call for an
-uncovered account. The token keeps one permit nonce per wallet, whoever the
+uncovered account. Money sent to the funder's wallet does not clear it: the
+funder gives a new permit, or tops up. With no permit held, or one past its
+deadline, the account reads `uncovered` with `why` in the same way (#440), and
+the next call asks again: the credit may be short only while another call's
+quote is out. The token keeps one permit nonce per wallet, whoever the
 spender is: a funder whose wallet has a permit at a store that is not yet
 sent cannot hold one here too - the first sent voids the other - so it
 tops this account up (`/pay`) or gives the permit once the store's is on
