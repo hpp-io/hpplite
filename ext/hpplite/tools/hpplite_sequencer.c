@@ -549,7 +549,7 @@ int main(int argc, char **argv) {
     signal(SIGINT, on_signal);
     int role = -1;
     /* what a supervisor cannot see otherwise (#368): SIGUSR1 prints the node's status; commits pending for
-    ** HPPLITE_STUCK_SECONDS (default 30) with no height posted are said once, with the node's last error */
+    ** HPPLITE_STUCK_SECONDS (default 30) with no height posted are said once, with the node's last error, and once more when that is over (#442) */
     const char *zStuck = getenv("HPPLITE_STUCK_SECONDS");
     int stuckAfter = zStuck && atoi(zStuck) > 0 ? atoi(zStuck) : 30, stuckFor = 0, stuckSaid = 0;
     int lastHeight = status_int(db, "height");
@@ -587,7 +587,10 @@ int main(int argc, char **argv) {
             height = status_int(db, "height"); pending = status_int(db, "pending");
         }
         if (pending > 0 && height == lastHeight) stuckFor++;
-        else { stuckFor = 0; stuckSaid = 0; lastHeight = height; }
+        else {
+            if (stuckSaid) fprintf(stderr, "hpplite-sequencer: %s no longer stuck: height %d pending %d\n", argv[1], height, pending);
+            stuckFor = 0; stuckSaid = 0; lastHeight = height;
+        }
         if (stuckFor >= stuckAfter && !stuckSaid) {
             char none[80];
             snprintf(none, sizeof none, "the node gave no reason (state %s)", state);

@@ -354,7 +354,8 @@ const db = new DatabaseSync("file:app.db?hpplite=on&l1=hpp-sepolia");
   last anchor). In `--dir` mode every database answers, on stdout. Commits
   pending for
   `HPPLITE_STUCK_SECONDS` (30) with nothing posted are said once, with the
-  node's last error (#368). In `--dir` mode SIGUSR1 prints a status line
+  node's last error (#368), and `no longer stuck: height N pending M` when
+  that is over (#442). In `--dir` mode SIGUSR1 prints a status line
   per database on stdout. A database file replaced or removed under the
   sequencer (another file at its path: a restore, a directory made again)
   ends the process with exit 4, after the node's line (#379): the node
