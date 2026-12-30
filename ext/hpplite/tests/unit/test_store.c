@@ -481,6 +481,44 @@ static void test_snapshot_made(const char *url) {
     PASS();
 }
 
+/* 6b2. A long log with no snapshot= (#447): one line on stderr at an anchor, with the setting that ends it */
+static void test_long_log_said(const char *url) {
+    TEST("snapshots: without snapshot=, an anchor a long log past the last snapshot says once that a rebuild replays it all, and names the setting; a short log and a node with snapshot= say nothing (#447)");
+    static const unsigned char kseq[32] = { [31] = 0x44 }, kseq2[32] = { [31] = 0x45 };
+    HppliteL1 *l1 = hpplite_l1_create_mock(), *l2;
+    TestNodeOpts o = { .storeUrl = url, .nodeId = "ll_w", .privkey = kseq };
+    HppliteNode *w = test_open_node(tpath("ll_w.db"), l1, &o);
+    char said[2048];
+    uint64_t dflt, h;
+    if (!w) FAIL("open");
+    dflt = w->longLog;
+    w->longLog = 3;
+    hpplite_node_exec(w, "CREATE TABLE t(v)", NULL); hpplite_node_flush_batch(w);
+    hpplite_node_exec(w, "INSERT INTO t VALUES(1)", NULL); hpplite_node_flush_batch(w);
+    h = anchor_said(w, said, sizeof said);
+    if (dflt != 10000 || h != 2 || strstr(said, "snapshot=")) { printf("(default %llu, anchored %llu, said \"%s\") ", (unsigned long long)dflt, (unsigned long long)h, said); hpplite_node_destroy(w); FAIL("two batches of three: nothing said"); }
+    hpplite_node_exec(w, "INSERT INTO t VALUES(2)", NULL); hpplite_node_flush_batch(w);
+    h = anchor_said(w, said, sizeof said);
+    if (h != 3 || !strstr(said, "hpplite: no snapshot, and 3 batches anchored: a rebuild replays them all; snapshot=<duration> makes one at an anchor\n")) {
+        printf("(anchored %llu, said \"%s\") ", (unsigned long long)h, said); hpplite_node_destroy(w); FAIL("a long log with no snapshot should be said");
+    }
+    hpplite_node_exec(w, "INSERT INTO t VALUES(3)", NULL); hpplite_node_flush_batch(w);
+    h = anchor_said(w, said, sizeof said);
+    hpplite_node_destroy(w);
+    if (h != 4 || strstr(said, "snapshot=")) { printf("(anchored %llu, said \"%s\") ", (unsigned long long)h, said); FAIL("said once"); }
+    l2 = hpplite_l1_create_mock();
+    o.nodeId = "ll_s"; o.privkey = kseq2; o.snapshotMs = 3600 * 1000;
+    w = test_open_node(tpath("ll_s.db"), l2, &o);
+    if (!w) FAIL("open with snapshot=");
+    w->longLog = 1;
+    hpplite_node_exec(w, "CREATE TABLE t(v)", NULL); hpplite_node_flush_batch(w); anchor_said(w, said, sizeof said);
+    hpplite_node_exec(w, "INSERT INTO t VALUES(1)", NULL); hpplite_node_flush_batch(w);
+    h = anchor_said(w, said, sizeof said);
+    hpplite_node_destroy(w);
+    if (h != 2 || strstr(said, "snapshot=")) { printf("(anchored %llu, said \"%s\") ", (unsigned long long)h, said); FAIL("a node with snapshot= says nothing"); }
+    PASS();
+}
+
 /* 6c. A replica from a snapshot (#222): it writes the snapshot the last anchor names, checked against the
 ** chain, and replays only the batches after it; the state is the one a replay from batch 1 reaches */
 static void test_snapshot_replica(const char *url) {
@@ -3553,6 +3591,7 @@ int main(int argc, char **argv) {
     test_one_write_per_batch(url);
     test_store_rate_limited(dir);
     test_snapshot_made(url);
+    test_long_log_said(url);
     test_snapshot_replica(url);
     test_snapshot_chunks(url);
     test_keep(url);

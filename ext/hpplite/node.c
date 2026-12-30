@@ -178,6 +178,7 @@ static int node_init_common(HppliteNode *node, const HppliteNodeConfig *config) 
     node->checkpointGiven = config->checkpointInterval > 0;
     node->config.batchIntervalMs = config->batchIntervalMs;
     node->config.maxBatchBytes = config->maxBatchBytes ? config->maxBatchBytes : 128 * 1024;
+    node->longLog = 10000;                          /* some 4 minutes of a rebuild, at the 40 batches a second measured on Sepolia (#447) */
     node->config.chainId = config->chainId;
     node->config.maxTxBytes = config->maxTxBytes;
     node->config.maxTxGas = config->maxTxGas;
@@ -3178,6 +3179,15 @@ static int node_anchor_once(HppliteNode *node) {
         if (node->snapHeight == to)
             fprintf(stderr, "hpplite: snapshot at height %llu: %llu bytes, in the anchor of batches %llu-%llu\n",
                     (unsigned long long)to, (unsigned long long)node->snapBytes, (unsigned long long)from, (unsigned long long)to);
+        /* a rebuild replays all past the last snapshot (#447); known once the last anchor's manifest was read */
+        if (node->config.snapshotIntervalMs <= 0 && node->snapLooked && !node->warnedLongLog && to - node->snapHeight >= node->longLog) {
+            if (node->snapHeight)
+                fprintf(stderr, "hpplite: the last snapshot is at height %llu, and %llu batches anchored since: a rebuild replays them all; snapshot=<duration> makes one at an anchor\n",
+                        (unsigned long long)node->snapHeight, (unsigned long long)(to - node->snapHeight));
+            else
+                fprintf(stderr, "hpplite: no snapshot, and %llu batches anchored: a rebuild replays them all; snapshot=<duration> makes one at an anchor\n", (unsigned long long)to);
+            node->warnedLongLog = 1;
+        }
         /* the anchor is the checkpoint */
         hpplite_set_checkpoint(ctx, to, root);
         node->lastCheckpointHeight = to;

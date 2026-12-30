@@ -957,6 +957,12 @@ one the anchors name, NULL for none. The sidecar's `_hpplite_snapshots` is
 no list of them: it holds the older ones `keep=` still keeps, and is empty
 while there is one.
 
+Without `snapshot=`, once 10,000 batches are anchored past the last
+snapshot, or past batch 1 when there is none, the sequencer says so at an
+anchor, once a run (#447): a rebuild would replay them all, some 4 minutes
+at 40 batches a second and longer with every batch. `height` less
+`snapshot_height` in `hpplite_status` is how many.
+
 A new replica (a node without `role=verify` on an empty file, #222)
 starts there: it reads the snapshot the last anchor's manifest names,
 checks the index against the manifest's hash and each chunk against the
