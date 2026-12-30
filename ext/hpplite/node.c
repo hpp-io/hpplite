@@ -178,6 +178,7 @@ static int node_init_common(HppliteNode *node, const HppliteNodeConfig *config) 
     node->checkpointGiven = config->checkpointInterval > 0;
     node->config.batchIntervalMs = config->batchIntervalMs;
     node->config.maxBatchBytes = config->maxBatchBytes ? config->maxBatchBytes : 128 * 1024;
+    node->progressMs = 10000;
     node->longLog = 10000;                          /* some 4 minutes of a rebuild, at the 40 batches a second measured on Sepolia (#447) */
     node->config.chainId = config->chainId;
     node->config.maxTxBytes = config->maxTxBytes;
@@ -4582,10 +4583,31 @@ int hpplite_node_list(HppliteNode *node, HppliteListFn fn, void *arg) {
 
 /* *pHead: 1 the chain's head was read and the file is there, 0 the sync stopped before it, left as it is where the
 ** head could not be read (nothing learned) */
+/* How far a history being read is (#445): the height, where it ends, what it began from, every progressMs on stderr */
+typedef struct {
+    int64_t startMs, saidMs;
+    uint64_t from;                  /* the height before the first batch read here */
+    int said;
+} HistoryProgress;
+
+static void node_history_progress(HppliteNode *node, HistoryProgress *p, uint64_t to, int end) {
+    int64_t now = node_current_time_ms(), ms = now - p->startMs;
+    uint64_t at = node->ctx->blockHeight - 1;
+    char zFrom[64];
+    if (end ? !p->said : now - p->saidMs < node->progressMs) return;
+    if (p->from == 0) snprintf(zFrom, sizeof zFrom, "batch 1");
+    else snprintf(zFrom, sizeof zFrom, "%sheight %llu", p->from == node->snapHeight ? "the snapshot at " : "", (unsigned long long)p->from);
+    fprintf(stderr, "hpplite: %s: height %llu of %llu, from %s, %.1f batches a second\n", end ? "the history is read" : "reading the history",
+            (unsigned long long)at, (unsigned long long)to, zFrom, (double)(at - p->from) * 1000.0 / (double)(ms > 0 ? ms : 1));
+    p->saidMs = now;
+    p->said = 1;
+}
+
 static int node_sync_from_l1(HppliteNode *node, int *pHead) {
     uint64_t lastBatch = 0, totalBatches = 0;
     unsigned char latestHash[32];
     int synced = 0;
+    HistoryProgress prog;
 
     if (node->config.listOnly) return 0;                /* role=list (#397): the history is listed, none of it applied */
     if (node_check_rollup(node) < 0) { *pHead = 0; return -1; }
@@ -4637,6 +4659,9 @@ static int node_sync_from_l1(HppliteNode *node, int *pHead) {
         if (started < 0) { node->state = HPPLITE_STATE_ERROR; return -1; }
         if (started > 0) synced++;
     }
+    prog.startMs = prog.saidMs = node_current_time_ms();
+    prog.from = node->ctx->blockHeight - 1;
+    prog.said = 0;
     while (node->ctx->blockHeight <= lastBatch && !(node->syncTo && node->ctx->blockHeight > node->syncTo) && !node->syncAtReached) {
         /* a verifier reads batch 1 first - every step since genesis is the stronger check - and a history pruned at
         ** the store (keep=, #223) has none to read: then the oldest snapshot the anchors still name (#224), its root
@@ -4676,7 +4701,7 @@ static int node_sync_from_l1(HppliteNode *node, int *pHead) {
                 fprintf(stderr, "hpplite: batch 1 cannot be read: trying the oldest snapshot the anchors name (a history pruned at the store, keep=)\n");
                 started = node_start_from_snapshot(node, lastBatch, 1);
                 if (started < 0) { node->state = HPPLITE_STATE_ERROR; return -1; }
-                if (started > 0) { synced++; continue; }
+                if (started > 0) { synced++; prog.from = node->ctx->blockHeight - 1; continue; }
                 if (node->snapshotPastStop)
                     hpplite_error(node->ctx, "batch 1 cannot be read (%s) and the oldest snapshot the store keeps is at %llu, past the stop: the batches before "
                                   "it are pruned (keep=), so the database as of an earlier height or time cannot be rebuilt", why, (unsigned long long)node->snapshotPastStop);
@@ -4699,7 +4724,9 @@ static int node_sync_from_l1(HppliteNode *node, int *pHead) {
         node->lastCheckpointHeight = node->ctx->lastCheckpointHeight;
         hpplite_batch_free(batch);
         synced++;
+        node_history_progress(node, &prog, node->syncTo && node->syncTo < lastBatch ? node->syncTo : lastBatch, 0);
     }
+    node_history_progress(node, &prog, node->syncTo && node->syncTo < lastBatch ? node->syncTo : lastBatch, 1);
     /* Caught up: what we rebuilt must be what the contract committed to.
     ** The DA contract keeps a rolling hash over every batch (#33); ours
     ** advanced with every batch finalized, replayed or skipped. A file from

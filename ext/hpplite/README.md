@@ -764,7 +764,13 @@ root), and `synced` (#381: 1 when the
 last sync that read the chain's head reached it, and the store's names past
 the anchor were read (#382); 0 after an open whose sync
 stopped or could not read the chain or the store, until a later one is made - the open
-returns either way, and `hpplite-sequencer` holds its "synced" line on it). `state` says what this node is doing about posting: `sequencing`,
+returns either way, and `hpplite-sequencer` holds its "synced" line on it).
+A history that takes longer than 10 seconds to read says how far it is on
+stderr, every 10 seconds and at the end (#445): `hpplite: reading the
+history: height H of T, from batch 1, R batches a second`, or `from the
+snapshot at height S`, or `from height N` for a file that had part of it.
+T is the anchored height; the store's batches past it are read after. A
+read that stops says why instead of the last line. `state` says what this node is doing about posting: `sequencing`,
 `retrying` (the last post failed, backing off), `waiting` (another instance
 holds the lease), `follower` (another connection on this file posts),
 `verify` (`role=verify`: an audit, never posts), `unposted` (no chain configured: the log waits for one), `local` (`l1=local`:

@@ -519,6 +519,62 @@ static void test_long_log_said(const char *url) {
     PASS();
 }
 
+/* a sync, and what it said on stderr */
+static int sync_said(HppliteNode *r, char *z, size_t n) {
+    int saved, fd, rc;
+    size_t got = 0;
+    FILE *f;
+    fflush(stderr);
+    saved = dup(2);
+    fd = open(tpath("said.txt"), O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd >= 0) { dup2(fd, 2); close(fd); }
+    rc = hpplite_node_sync_from_l1(r, 1);
+    fflush(stderr);
+    dup2(saved, 2); close(saved);
+    f = fopen(tpath("said.txt"), "r");
+    if (f) { got = fread(z, 1, n - 1, f); fclose(f); }
+    z[got] = 0;
+    return rc;
+}
+
+/* 6b3. A history being read says how far it is (#445): the height, where it ends, what it began from */
+static void test_history_progress(const char *url) {
+    TEST("a history being read says how far it is (#445): the height, the one it goes to, batch 1 or the snapshot it began from, and the end; a short read says nothing");
+    static const unsigned char kseq[32] = { [31] = 0x46 };
+    HppliteL1 *l1 = hpplite_l1_create_mock();
+    TestNodeOpts o = { .storeUrl = url, .nodeId = "pg_w", .privkey = kseq, .snapshotMs = 3600 * 1000 };
+    TestNodeOpts v = { .storeUrl = url, .verifyOnly = 1, .noSync = 1, .nodeId = "pg_v", .privkey = kseq };
+    HppliteNode *w = test_open_node(tpath("pg_w.db"), l1, &o), *r;
+    char said[8192];
+    int i, k;
+    if (!w) FAIL("open");
+    hpplite_node_exec(w, "CREATE TABLE t(v)", NULL); hpplite_node_flush_batch(w);
+    hpplite_node_exec(w, "INSERT INTO t VALUES(1)", NULL); hpplite_node_flush_batch(w);
+    if (hpplite_node_anchor(w) != 2) { hpplite_node_destroy(w); FAIL("the anchor 1-2, with a snapshot at 2"); }
+    for (i = 0; i < 3; i++) { hpplite_node_exec(w, "INSERT INTO t VALUES(2)", NULL); hpplite_node_flush_batch(w); }
+    if (hpplite_node_anchor(w) != 5) { hpplite_node_destroy(w); FAIL("the anchor 3-5"); }
+    for (k = 0; k < 3; k++) {      /* a verifier from batch 1; a replica from the snapshot; a verifier, too quick to say anything */
+        const char *why = NULL;
+        v.fromSnapshot = k == 1;
+        r = test_open_node(tpath(k == 0 ? "pg_v.db" : k == 1 ? "pg_r.db" : "pg_q.db"), l1, &v);
+        if (!r) { why = "open a reader"; }
+        else {
+            if (k < 2) r->progressMs = 0;
+            sync_said(r, said, sizeof said);
+            if (hpplite_get_block_height(r->ctx) != 6) why = "the history is read";
+            else if (k == 0 && !strstr(said, "hpplite: reading the history: height 1 of 5, from batch 1, ")) why = "the height, the end, from batch 1";
+            else if (k == 1 && !strstr(said, "hpplite: reading the history: height 3 of 5, from the snapshot at height 2, ")) why = "from the snapshot at 2";
+            else if (k < 2 && !strstr(said, "hpplite: the history is read: height 5 of 5, ")) why = "the end is said";
+            else if (k == 2 && strstr(said, "the history")) why = "a short read says nothing";
+            r->l1 = NULL;
+            hpplite_node_destroy(r);
+        }
+        if (why) { printf("(%d: said \"%.900s\") ", k, said); hpplite_node_destroy(w); FAIL(why); }
+    }
+    hpplite_node_destroy(w);
+    PASS();
+}
+
 /* 6c. A replica from a snapshot (#222): it writes the snapshot the last anchor names, checked against the
 ** chain, and replays only the batches after it; the state is the one a replay from batch 1 reaches */
 static void test_snapshot_replica(const char *url) {
@@ -3592,6 +3648,7 @@ int main(int argc, char **argv) {
     test_store_rate_limited(dir);
     test_snapshot_made(url);
     test_long_log_said(url);
+    test_history_progress(url);
     test_snapshot_replica(url);
     test_snapshot_chunks(url);
     test_keep(url);

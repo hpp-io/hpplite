@@ -236,6 +236,7 @@ typedef struct HppliteNode {
     int warnedSnapshot;             /* said once why no snapshot is made */
     uint64_t longLog;               /* so many batches past the last snapshot, and no snapshot= : said once (#447) */
     int warnedLongLog;
+    int64_t progressMs;             /* a history being read says how far it is this often (#445) */
     unsigned char snapRoot[32];     /* the latest snapshot's root */
     HppliteSnapRef spare;           /* a snapshot made for an anchor the chain refused (#237): reused when the retry anchors the same height and root */
     unsigned char spareRoot[32];
