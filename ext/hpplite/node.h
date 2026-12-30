@@ -237,6 +237,7 @@ typedef struct HppliteNode {
     unsigned char snapRoot[32];     /* the latest snapshot's root */
     HppliteSnapRef spare;           /* a snapshot made for an anchor the chain refused (#237): reused when the retry anchors the same height and root */
     unsigned char spareRoot[32];
+    uint64_t snapBytes;             /* the bytes of the last one made here, for the line that says it (#448) */
     HppliteSnapRef *aEarlier;       /* keep= (#223): the older snapshots still kept, oldest first - the sequencer's own list, in the
                                     ** sidecar's _hpplite_snapshots (#257); the manifest names the oldest of them as "earliest" */
     int nEarlier, nEarlierAlloc;

@@ -950,6 +950,13 @@ manifest names the latest one, so the last anchor always does; a restart
 finds it in the last anchor's manifest. An anchor the chain refuses drops
 the snapshot it made. Each chunk is a write at a paid store.
 
+Once the chain has the anchor the sequencer says so on stderr, once for
+each snapshot made (#448): `hpplite: snapshot at height N: B bytes, in the
+anchor of batches F-T`. `snapshot_height` in `hpplite_status` is the newest
+one the anchors name, NULL for none. The sidecar's `_hpplite_snapshots` is
+no list of them: it holds the older ones `keep=` still keeps, and is empty
+while there is one.
+
 A new replica (a node without `role=verify` on an empty file, #222)
 starts there: it reads the snapshot the last anchor's manifest names,
 checks the index against the manifest's hash and each chunk against the
@@ -959,7 +966,8 @@ then the file is the image, the bookkeeping is at that height (the root a
 checkpoint), and the sync goes on with the batches after it - a replica of
 a long history reads one image and an anchor interval or so of batches. A
 snapshot that fails a check is said on stderr and the replica replays from
-batch 1. `snapshot_height` in `hpplite_status` is the one it started from.
+batch 1. `snapshot_height` in a replica's `hpplite_status` is the one it
+started from.
 
 With `keep=<duration>` (#223) the history is bounded: the manifests also
 name the oldest snapshot still kept (`"earliest": {...}`, #257: where a

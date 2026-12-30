@@ -2601,6 +2601,7 @@ static int node_make_snapshot(HppliteNode *node, uint64_t height, const unsigned
     hpplite_store_sha256((const uint8_t *)text, strlen(text), node->snapIndexSha);
     memcpy(node->snapRoot, root, 32);
     node->snapAt = (int64_t)time(NULL);
+    node->snapBytes = (uint64_t)ss.total;
     node->snapLooked = 1;
     node->warnedSnapshot = 0;
     rc = 0;
@@ -3173,6 +3174,10 @@ static int node_anchor_once(HppliteNode *node) {
         }
         if (trc != SQLITE_OK) hpplite_error(ctx, "anchor: batches %llu-%llu are anchored but their rows could not be cleared (rc=%d); cleared at the next anchor", (unsigned long long)from, (unsigned long long)to, trc);
         node->anchoredHeight = to;
+        /* one made at this anchor is at its height, one carried forward is below it (#448) */
+        if (node->snapHeight == to)
+            fprintf(stderr, "hpplite: snapshot at height %llu: %llu bytes, in the anchor of batches %llu-%llu\n",
+                    (unsigned long long)to, (unsigned long long)node->snapBytes, (unsigned long long)from, (unsigned long long)to);
         /* the anchor is the checkpoint */
         hpplite_set_checkpoint(ctx, to, root);
         node->lastCheckpointHeight = to;

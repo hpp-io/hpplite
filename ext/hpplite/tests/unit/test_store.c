@@ -374,10 +374,31 @@ static int range_snapshot(HppliteL1 *l1, HppliteStore *rs, uint64_t to, uint64_t
     return rc;
 }
 
+/* an anchor, and what it said on stderr */
+static uint64_t anchor_said(HppliteNode *w, char *z, size_t n) {
+    const char *path = tpath("said.txt");
+    uint64_t h;
+    int saved, fd;
+    size_t got = 0;
+    FILE *f;
+    fflush(stderr);
+    saved = dup(2);
+    fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600);
+    if (fd >= 0) { dup2(fd, 2); close(fd); }
+    h = hpplite_node_anchor(w);
+    fflush(stderr);
+    dup2(saved, 2); close(saved);
+    f = fopen(tpath("said.txt"), "r");
+    if (f) { got = fread(z, 1, n - 1, f); fclose(f); }
+    z[got] = 0;
+    fputs(z, stderr);
+    return h;
+}
+
 /* 6b. Snapshots (#221): a page-mode sequencer with snapshot= makes one at an anchor - the database as of the
 ** anchored height, sealed as a batch, in chunks at the store under an index - and every later anchor names it */
 static void test_snapshot_made(const char *url) {
-    TEST("snapshots: snapshot= makes one at the anchor (the file at the anchored height, its root the range's), named by that manifest and every later one, a restart too");
+    TEST("snapshots: snapshot= makes one at the anchor (the file at the anchored height, its root the range's), named by that manifest and every later one, a restart too; said once on stderr, with its bytes (#448)");
     static const unsigned char kseq[32] = { [31] = 0x79 };
     HppliteL1 *l1 = hpplite_l1_create_mock();
     TestNodeOpts o = { .storeUrl = url, .nodeId = "snap_w", .privkey = kseq, .snapshotMs = 3600 * 1000 };
@@ -385,8 +406,9 @@ static void test_snapshot_made(const char *url) {
     HppliteStore *rs;
     HppliteRange r;
     uint64_t h = 0;
-    char zIndex[64], cid[64];
+    char zIndex[64], cid[64], said[2048], want[128];
     int i;
+    double bytes = 0;
     if (!w) FAIL("open");
     rs = hpplite_store_open(url, NULL, 0);
     hpplite_node_exec(w, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)", NULL);
@@ -394,7 +416,7 @@ static void test_snapshot_made(const char *url) {
         hpplite_node_exec(w, "INSERT INTO t(v) VALUES(randomblob(3000))", NULL);
         if (hpplite_node_flush_batch(w) < 1) { printf("(%s) ", status_text(w->db, "last_error")); hpplite_node_destroy(w); hpplite_store_close(rs); FAIL("flush"); }
     }
-    if (hpplite_node_anchor(w) != 3) { printf("(%s) ", status_text(w->db, "last_error")); hpplite_node_destroy(w); hpplite_store_close(rs); FAIL("the anchor 1-3"); }
+    if (anchor_said(w, said, sizeof said) != 3) { printf("(%s) ", status_text(w->db, "last_error")); hpplite_node_destroy(w); hpplite_store_close(rs); FAIL("the anchor 1-3"); }
     if (status_int(w->db, "snapshot_height") != 3 || range_snapshot(l1, rs, 3, &h, zIndex) != 0 || h != 3) {
         printf("(status %lld, manifest %llu) ", (long long)status_int(w->db, "snapshot_height"), (unsigned long long)h);
         hpplite_node_destroy(w); hpplite_store_close(rs); FAIL("the anchor's manifest names a snapshot at 3");
@@ -423,6 +445,7 @@ static void test_snapshot_made(const char *url) {
             if (hpplite_hex_to_bytes(cJSON_GetObjectItemCaseSensitive(c, "sha256")->valuestring + 2, want, 32) != 32 || memcmp(d, want, 32) != 0) { free(part); why = "each chunk is the sha-256 the index names"; break; }
             all = realloc(all, total + n); memcpy(all + total, part, n); total += n; free(part);
         }
+        if (!why) bytes = (double)total;
         if (!why && total != (size_t)cJSON_GetObjectItemCaseSensitive(ix, "bytes")->valuedouble) why = "the chunks join to the index's size";
         if (!why && !(b = hpplite_node_decode(w, 3, all, total))) why = "the snapshot opens with the sequencer's key at its height";
         if (!why && (!b->bPages || !(pb = hpplite_pagebatch_decode(b->pPagesRaw, b->nPagesRaw)))) why = "the snapshot is a page batch";
@@ -433,9 +456,11 @@ static void test_snapshot_made(const char *url) {
         free(all); cJSON_Delete(ix); hpplite_l1_range_clear(&r);
         if (why) { hpplite_node_destroy(w); hpplite_store_close(rs); FAIL(why); }
     }
+    snprintf(want, sizeof want, "hpplite: snapshot at height 3: %.0f bytes, in the anchor of batches 1-3\n", bytes);
+    if (!strstr(said, want)) { printf("(said \"%s\", want \"%s\") ", said, want); hpplite_node_destroy(w); hpplite_store_close(rs); FAIL("the snapshot made is said, once the chain has its anchor"); }
     /* two more batches: the next anchor names the same snapshot (snapshot= 1h: not yet another) */
     for (i = 0; i < 2; i++) { hpplite_node_exec(w, "INSERT INTO t(v) VALUES('later')", NULL); hpplite_node_flush_batch(w); }
-    if (hpplite_node_anchor(w) != 5 || range_snapshot(l1, rs, 5, &h, cid) != 0 || h != 3 || strcmp(cid, zIndex) != 0) {
+    if (anchor_said(w, said, sizeof said) != 5 || strstr(said, "snapshot at") || range_snapshot(l1, rs, 5, &h, cid) != 0 || h != 3 || strcmp(cid, zIndex) != 0) {
         hpplite_node_destroy(w); hpplite_store_close(rs); FAIL("the next anchor carries the snapshot at 3 forward");
     }
     /* a new process: it finds the snapshot in the last anchor's manifest and carries it on */
@@ -445,7 +470,7 @@ static void test_snapshot_made(const char *url) {
     if (!w) { hpplite_store_close(rs); hpplite_l1_disconnect(l1); FAIL("reopen"); }
     hpplite_node_exec(w, "INSERT INTO t(v) VALUES('after the restart')", NULL);
     hpplite_node_flush_batch(w);
-    if (hpplite_node_anchor(w) != 6 || range_snapshot(l1, rs, 6, &h, cid) != 0 || h != 3 || strcmp(cid, zIndex) != 0 || status_int(w->db, "snapshot_height") != 3) {
+    if (anchor_said(w, said, sizeof said) != 6 || strstr(said, "snapshot at") || range_snapshot(l1, rs, 6, &h, cid) != 0 || h != 3 || strcmp(cid, zIndex) != 0 || status_int(w->db, "snapshot_height") != 3) {
         printf("(%s) ", status_text(w->db, "last_error"));
         hpplite_node_destroy(w); hpplite_store_close(rs); FAIL("after a restart the anchor still names the snapshot at 3");
     }
