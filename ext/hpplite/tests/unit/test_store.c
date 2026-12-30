@@ -519,6 +519,28 @@ static void test_long_log_said(const char *url) {
     PASS();
 }
 
+/* 6b4. An anchor that comes a moment before snapshot= is full makes the snapshot (#449), not the one after it */
+static void test_snapshot_due(const char *url) {
+    TEST("snapshots: an anchor some seconds before snapshot= is full makes the snapshot all the same, one minutes before it does not (#449)");
+    static const unsigned char kseq[32] = { [31] = 0x47 };
+    HppliteL1 *l1 = hpplite_l1_create_mock();
+    TestNodeOpts o = { .storeUrl = url, .nodeId = "du_w", .privkey = kseq, .snapshotMs = 3600 * 1000 };
+    HppliteNode *w = test_open_node(tpath("du_w.db"), l1, &o);
+    long long a, b, c;
+    if (!w) FAIL("open");
+    hpplite_node_exec(w, "CREATE TABLE t(v)", NULL); hpplite_node_flush_batch(w); hpplite_node_anchor(w);
+    a = status_int(w->db, "snapshot_height");
+    w->snapAt = (int64_t)time(NULL) - 3300;                        /* five minutes to go */
+    hpplite_node_exec(w, "INSERT INTO t VALUES(1)", NULL); hpplite_node_flush_batch(w); hpplite_node_anchor(w);
+    b = status_int(w->db, "snapshot_height");
+    w->snapAt = (int64_t)time(NULL) - 3590;                        /* ten seconds to go */
+    hpplite_node_exec(w, "INSERT INTO t VALUES(2)", NULL); hpplite_node_flush_batch(w); hpplite_node_anchor(w);
+    c = status_int(w->db, "snapshot_height");
+    hpplite_node_destroy(w);
+    if (a != 1 || b != 1 || c != 3) { printf("(snapshots at %lld, %lld, %lld) ", a, b, c); FAIL("one at 1, still that one at 2, a new one at 3"); }
+    PASS();
+}
+
 /* a sync, and what it said on stderr */
 static int sync_said(HppliteNode *r, char *z, size_t n) {
     int saved, fd, rc;
@@ -3649,6 +3671,7 @@ int main(int argc, char **argv) {
     test_snapshot_made(url);
     test_long_log_said(url);
     test_history_progress(url);
+    test_snapshot_due(url);
     test_snapshot_replica(url);
     test_snapshot_chunks(url);
     test_keep(url);

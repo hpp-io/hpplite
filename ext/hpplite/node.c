@@ -2657,8 +2657,10 @@ static void node_anchor_snapshot(HppliteNode *node, cJSON *m, uint64_t lastBatch
         cJSON_Delete(prev);
         node->snapLooked = 1;
     }
-    if (node->config.snapshotIntervalMs > 0
-        && (node->snapHeight == 0 || ((int64_t)time(NULL) - node->snapAt) * 1000 >= (int64_t)node->config.snapshotIntervalMs)) {
+    /* the anchors come at their own spacing: one a moment before snapshot= is full makes it, or a multiple of anchor=
+    ** would wait for the anchor after (#449): a tenth of snapshot= early, a minute at most */
+    int64_t due = (int64_t)node->config.snapshotIntervalMs, early = due / 10 < 60000 ? due / 10 : 60000;
+    if (due > 0 && (node->snapHeight == 0 || ((int64_t)time(NULL) - node->snapAt) * 1000 >= due - early)) {
         uint64_t ph = node->snapHeight;
         char pIndex[64];
         unsigned char pSha[32];

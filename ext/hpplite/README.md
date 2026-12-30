@@ -941,7 +941,9 @@ it the store alone holds the batches, for one anchor interval at most. What
 a run leaves at the store, the next run anchors first.
 
 With `snapshot=` (page capture, #221), an anchor whose last snapshot is
-older than that makes a new one: the database as of the anchored height,
+older than that (less a minute, or a tenth of it when that is shorter, so
+that an anchor a moment early does not leave it to the next, #449) makes a
+new one: the database as of the anchored height,
 taken from the images the page mode keeps after the last finalized batch
 (never a read of the live file, so it is that height's state exactly),
 encoded as a page batch with every page whole, compressed, and sealed as a
