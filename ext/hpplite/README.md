@@ -1420,6 +1420,17 @@ a script, `tools/acceptance.sh` (#258): four runs, each saying what it
 proves, and no pass reported while one is missing; its real-L1 build
 compiles the examples CI compiles (#261).
 
+**v0.14.0** (2026-12-30): a snapshot of only what changed.
+
+**Upgrade the readers first** - replicas, `hpplite-verify`, whatever rebuilds a database - then the sequencer. A reader from before this version refuses a snapshot of changes ("its index is malformed") and replays the history instead: right, and slower.
+
+- **A snapshot after the first holds the pages changed since the last full copy (#450)**, not the whole database. At 200 MB with 1% of the rows changed: 2 MB put, for 206 MB. A new full copy is made when half as many pages differ as the copy has, when it is 7 days old, when the readers changed, or when the file beside the database that knows its pages (`<db>-hpplite-base`) is missing or damaged. `keep=` prunes only at a full copy, so it may hold more history than before, never less.
+- **An anchor a moment early makes the snapshot that is due (#449).** With `snapshot=1h` and an anchor every 30 minutes they came 90 minutes apart.
+- **The sequencer says when a snapshot is made (#448)**, and once a run when a long history has none to rebuild from (#447).
+- **A history being read says how far it is (#445)**, every 10 seconds on stderr.
+- **Known:** no anchor is made while a backlog is being posted, whatever `anchor=` says (#451); `hpplite-verify --to` a height inside a commit cut over several batches waits a minute and says "NOT verified" with no reason, and the history is sound (#452); a stop before a pruned history may name the wrong snapshot as the oldest kept (#453).
+- The contract, the store's protocol and the relay's are unchanged.
+
 **v0.13.2** (2026-12-30): a write followed at once by a `VACUUM`, and Base Sepolia.
 
 - **A batch that does not replay is no longer posted after a `VACUUM` (#444).** A write and a `VACUUM` that made the file shorter, taken as one batch that was then over the chain's size limit: the next try took the write alone and made its root with the pages the `VACUUM` had cut off missing. `hpplite-verify`, a rebuild and `adopt=on` stop at such a batch ("the root after applying it differs from the posted one"). The app's own file was not damaged. The fix makes no more of them; a log that has one stays as it is, and `hpplite-verify` names the height. Any app that runs a plain `VACUUM` should take this version and verify its log once. Not tried: a batch given back by a failed post, on a store.
