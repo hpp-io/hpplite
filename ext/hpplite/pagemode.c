@@ -714,6 +714,12 @@ void hpplite_pagemode_failed(HpplitePageMode *pm) {
     if (old && pg <= pm->sizeThen && prevRead(pm, pg, old)) hpplite_pageroot_set(pm->pRoot, pg, old);
     sqlite3_free(old);                                          /* none: beyond the posted file, cut off below */
   }
+  /* and the pages the commits cut off without writing them (a VACUUM): the next try may take fewer commits (#444) */
+  if (pm->nDirty > 0 && pm->sizeAfter < pm->sizeThen) {
+    unsigned char *old = sqlite3_malloc64((sqlite3_uint64)pm->pageSize);
+    for (pg = pm->sizeAfter + 1; old && pg <= pm->sizeThen; pg++) if (prevRead(pm, pg, old)) hpplite_pageroot_set(pm->pRoot, pg, old);
+    sqlite3_free(old);
+  }
   hpplite_pageroot_truncate(pm->pRoot, pm->sizeThen);
   pm->pieceMore = 0;
   /* the commits back at the head of the queue, in order */

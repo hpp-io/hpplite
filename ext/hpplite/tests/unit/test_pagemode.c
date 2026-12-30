@@ -498,6 +498,43 @@ static void test_commit_over_the_limit_is_cut_into_pieces(void) {
     PASS();
 }
 
+/* #444: a batch given back - too large once packed here, a failed post elsewhere - whose commits cut the file: the
+** root goes back with the pages that were cut, not only those written, as the next try may take fewer of the commits */
+static void test_batch_given_back_after_the_file_shrank(void) {
+    TEST("a small commit and a VACUUM that shrinks the file, built together, too large, and built again apart: a replica replays them");
+    reset_dir();
+    HppliteL1 *l1 = hpplite_l1_create_mock();
+    TestNodeOpts o = { .noEncrypt = 1, .maxBatchBytes = 32 * 1024, .checkpointInterval = TEST_INTERVAL_1000 };
+    HppliteNode *s = test_open_node(DIR "/gb.db", l1, &o);
+    if (!s) FAIL("open");
+    hpplite_node_exec(s, "CREATE TABLE t(id INTEGER PRIMARY KEY, v BLOB); CREATE TABLE u(v)", NULL);
+    hpplite_node_exec(s, "BEGIN; WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i < 60) INSERT INTO t(v) SELECT randomblob(3500) FROM s; COMMIT", NULL);
+    if (hpplite_node_flush_batch(s) == 0) FAIL("flush 1");
+    hpplite_node_exec(s, "DELETE FROM t WHERE id % 2 = 0", NULL);
+    if (hpplite_node_flush_batch(s) == 0) FAIL("flush 2");
+    /* a diff that packs to almost nothing: the next budget is a guess far over the limit */
+    hpplite_node_exec(s, "INSERT INTO u VALUES('first')", NULL);
+    uint64_t before = hpplite_node_flush_batch(s);
+    if (before == 0) FAIL("flush 3");
+    long long pages = scalar(s->db, "PRAGMA page_count");
+    hpplite_node_exec(s, "INSERT INTO u VALUES('small')", NULL);
+    if (sqlite3_exec(s->db, "VACUUM", NULL, NULL, NULL) != SQLITE_OK) FAIL("VACUUM");
+    long long cut = scalar(s->db, "PRAGMA page_count");
+    uint64_t last = hpplite_node_flush_batch(s);
+    size_t len = 0; uint8_t *raw = hpplite_l1_get_batch(l1, before + 1, &len);
+    HppliteNode *r = open_pages_role(DIR "/gbr.db", l1, 1, 0, 1);
+    long long rows = r ? scalar(r->db, "SELECT count(*) FROM t") : -1;
+    int same = r && same_root(s, r);
+    printf("(%lld pages cut to %lld; heights %llu to %llu, the small commit's %zu bytes; replica %lld rows, roots %s) ", pages, cut,
+           (unsigned long long)before + 1, (unsigned long long)last, len, rows, same ? "equal" : "differ");
+    free(raw);
+    if (r) hpplite_node_destroy(r);
+    hpplite_node_destroy(s); hpplite_l1_disconnect(l1);
+    if (cut >= pages || last < before + 2) FAIL("the case is not the one meant: the file should shrink and the two commits part");
+    if (rows != 30 || !same) FAIL("the replica cannot replay what was posted");
+    PASS();
+}
+
 /* the process dies with a piece of a commit in flight (#152): the reopened
 ** sequencer takes the piece as posted and ships the file whole again; a
 ** reader that rebuilds from the chain, pieces and all, equals it */
@@ -962,6 +999,7 @@ int main(void) {
     test_batch_one_carries_the_name();
     test_fresh_plain_node_reads_the_applied_pages();
     test_commit_over_the_limit_is_cut_into_pieces();
+    test_batch_given_back_after_the_file_shrank();
     test_death_between_pieces();
     test_rows_history_refused();
     test_image_batch_adopted_by_a_fresh_sequencer();
