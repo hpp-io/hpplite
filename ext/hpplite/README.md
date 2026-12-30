@@ -199,7 +199,7 @@ The factory addresses live in one place in code (`da_uri.c`, `HPPLITE_NETWORKS`)
 | `privkey` | Yes | Private key for signing (or `keyfile=/path`; see Keys) |
 | `chainid` | With `rpc` | Chain id of the RPC (set by `l1`) |
 | `role` | No | `verify`: an audit connection - rebuilds and compares, never posts, claims the lease or creates a rollup (what `hpplite-verify` uses, #5). `list`: a verifier that applies nothing - its rollup's batches are listed, not rebuilt (`hpplite-verify --list`, #397). Any other value refuses the open (#248); a sequencer needs no `role=` |
-| `snapshot` | No | With `store=` on a chain with ranges: how often the sequencer snapshots the database at an anchor - `24h`, `1h`; `0` (default) never (#221). The snapshot is the file at the anchored height, sealed like a batch, at the store in chunks under an index the anchor's manifest names, so a replica can start there instead of at batch 1. Also `HPPLITE_SNAPSHOT`. See Stores and commitments |
+| `snapshot` | No | With `store=` on a chain with ranges: how often the sequencer snapshots the database at an anchor - `24h`, `1h`; `0` (default) never (#221). The snapshot is the file at the anchored height, sealed like a batch, at the store in chunks under an index the anchor's manifest names, so a replica can start there instead of at batch 1. After a full copy, a snapshot is the pages changed since it (#450). Also `HPPLITE_SNAPSHOT`. See Stores and commitments |
 | `store` | No | `on` for the network's canonical store (`l1=hpp-sepolia`: `https://store.sepolia.hpplite.hpp.io`; `l1=hpp-mainnet`: `https://store.hpplite.hpp.io`; `l1=base-sepolia`: `https://store.base-sepolia.hpplite.hpp.io`; a network without one refuses to open, #192), or `http://host:port` of a store speaking `hpplite-store/2` (`operators/store/hpplite_store.py`, or the canonical one): the rollup's bucket, kept while its funding wallet covers it (#214). The batch bytes go there and the chain holds the commitment - hash, reference, and with each anchor the store's signed bucket statement (#11, #33). A replica needs the same `store=` to rebuild. The protocol: [doc/store-protocol.md](doc/store-protocol.md). Also `HPPLITE_STORE` |
 | `funder` | No | `0x…`: the bucket's funding wallet is another's - a platform's treasury, bound to the bucket and given its permit from the platform's control plane (#272). The node derives no funding key, binds nothing, gives no permit and pays no 402: a bucket not bound to that wallet, or an uncovered account, keeps the batches pending with `waiting for the funder 0x…` (said once), and the write resumes when the platform has bound or covered it. `store_funder` shows the external wallet. A platform that owns the rollup binds the bucket alone (a Bind signed by the funder when the funder is the rollup's `owner()` on chain, #273); otherwise `SELECT hpplite_bind_signature('0x<funder>', issuedAt)` gives the app's half of the binding. The funder may bound the bucket's day (`Cap`, doc/store-protocol.md, #274: writes and bytes per rolling day; a batch is one write, its name, #296); past it the store answers 429, the node keeps the batch pending with `the bucket's daily cap is reached` and tries again at its next flush. Also `HPPLITE_FUNDER`. Default: the node's own derived funding wallet |
 | `relay` | No | `on` for the network's canonical relay (`l1=hpp-sepolia`: `https://relay.sepolia.hpplite.hpp.io`; `l1=hpp-mainnet`: `https://relay.hpplite.hpp.io`; `l1=base-sepolia`: `https://relay.base-sepolia.hpplite.hpp.io`, #192), or `http://host:port` of a relay ([operators/relay](operators/relay/README.md), #170): every write to the chain goes there as its EIP-712 signed form, paid over x402 like the store: creating the rollup (VERSION 10 factories), the lease, anchors, commitments, checkpoints. A node with USDC.e and no ETH runs this way: the token goes on the node's funding wallet, the one that pays the store (`relay_payer` in `hpplite_status`; derived from the key, #371), and the node key's own wallet is asked where the relay refuses that one - a node set up before #371 still pays, and says which wallet did. With `funder=` there is no funding wallet and the key's own pays. When the relay fails, the wallet sends the plain transaction itself if it holds ETH; otherwise the write waits and `last_error` says why (#126). A platform may pay the relay for its apps' rollups instead of each app's key (#276, doc/relay-protocol.md "Accounts and sponsorship"): the treasury gives the relay a permit and sponsors the rollup - the rollup's owner or sequencer signing beside it, unless the treasury is one of them - and the app's calls are answered without a 402; the node needs no setting for it (`operators/relay/sponsor.py` is the treasury's side from the command line). The protocol: [doc/relay-protocol.md](doc/relay-protocol.md) (#188). Also `HPPLITE_RELAY` |
@@ -209,7 +209,7 @@ The factory addresses live in one place in code (`da_uri.c`, `HPPLITE_NETWORKS`)
 | `adopt` | No | `on`, for one start: a sequencer's file that is not its rollup's history - a platform's copy restored onto a new host, a key that sequenced another file before - is taken as the state (#380). It acts where the file has no bookkeeping beside it (`<file>-hpplite.db`), holds at least one table, and the rollup has a history: the history is read and kept, none of it is written to the file, and the file goes whole as the next height, the application's connection open throughout. Without it the history is written over the file, or, with the application's connection open, the sequencer stops. It is the owner's word that this file is the database: rows the history held and the file does not are in no state after it. Elsewhere it changes nothing - a file with its bookkeeping, an empty file (rebuilt from the history), a new rollup, a replica. See [A restored file](#a-restored-file-380). Also `HPPLITE_ADOPT` |
 | `anchorclose` | No | `on` (default): a close with batches at the store since the last anchor anchors them. `off`: the close flushes what is pending to the store and leaves the anchor to the timer (`anchor=`) or `hpplite_anchor()` (#266) - for an app that sleeps and wakes, one anchor a day (`anchor=24h`) instead of one per cycle; until the timer, the last day's writes rest on the store alone, the soft tier `hpplite-verify` reports; what a run left at the store waits for the next run's cadence too (with the default, a run that died before its close-anchor is anchored soon after the next open, #270). Also `HPPLITE_ANCHOR_CLOSE` |
 | `datadir` | No | Where the per-wallet spending ledger `spend-<wallet>.json` lives (`HPPLITE_SPEND_CAP`, #173). It spans every database the wallet writes, so it cannot live in a database's sidecar, where everything else HPPLite keeps is. Default `/tmp/hpplite`. Also `HPPLITE_DATA_DIR` |
-| `keep` | No | With `snapshot=`: how long the store keeps the history behind a snapshot - `all` (default: every batch, an audit log) or `7d`, `24h`, `30m` (#223). After each anchor the sequencer signs a `Prune` at the newest snapshot made at least that long ago; the store lets go of the batches and older snapshots below it. Each manifest names the latest snapshot and the oldest still kept; the ones between are the sequencer's own bookkeeping, in its sidecar (#257: no list to overflow, any `keep` with any `snapshot=` opens). The current state stays provable (that snapshot's root is anchored, then the batches after it); what is lost is replaying how the state got there, and `hpplite-verify --to`/`--at` before it. Also `HPPLITE_KEEP` |
+| `keep` | No | With `snapshot=`: how long the store keeps the history behind a snapshot - `all` (default: every batch, an audit log) or `7d`, `24h`, `30m` (#223). After each anchor the sequencer signs a `Prune` at the newest full copy among the snapshots made at least that long ago (#450); the store lets go of the batches and older snapshots below it. Each manifest names the latest snapshot and the oldest still kept; the ones between are the sequencer's own bookkeeping, in its sidecar (#257: no list to overflow, any `keep` with any `snapshot=` opens). The current state stays provable (that snapshot's root is anchored, then the batches after it); what is lost is replaying how the state got there, and `hpplite-verify --to`/`--at` before it. Also `HPPLITE_KEEP` |
 | `interval` | No | Batch flush interval: `500ms`, `5s`, `1m`, `1h`; `0` = no timer (flush on `hpplite_flush()` or close). A duration - here and for `anchor`, `snapshot` and `keep` - is a whole number with `ms`, `s`, `m`, `h` or `d` (no unit: seconds; for `keep`, days and no `ms`), up to 24 days for a timer; one that does not parse (`anchor=1.5h`, `keep=1w`) refuses the open and names the setting, where it used to leave the default without a word (#393). The default is 5 s, except that `l1=hpp-sepolia` (and `hpp-mainnet`) makes it 30 min for a node without a store, the chain's own cadence (HPP anchors to L1 every 30 minutes, so a batch posted more often only waits in the queue, and each batch costs its own commitment; see Gas Costs). With `store=` the chain's cadence goes to `anchor` instead and the interval stays 5 s: the batches reach the store in seconds, the chain gets one commitment per anchor (#164). Seconds for development, the chain's cadence in production. The timer also flushes early once the pending log reaches half the DA limit, so a busy writer posts as it goes (#143) |
 | `encrypt` | No | `on` (default when a key is present) or `off` |
 | `compress` | No | `on` (default): the page batch is deflated before it is sealed or posted when that shrinks it (#12); `off`: posted as is. Every reader takes both forms. Also `HPPLITE_COMPRESS` |
@@ -958,9 +958,36 @@ manifest names the latest one, so the last anchor always does; a restart
 finds it in the last anchor's manifest. An anchor the chain refuses drops
 the snapshot it made. Each chunk is a write at a paid store.
 
+After such a full copy, the next snapshots are made on it (#450): only the
+pages that differ from it now, each whole, sealed at their own height. The
+index then has no `chunks` of its own but `parts`, in order, `{v: 2, height,
+root, chain, block, at, parts: [{height, root, chunks, bytes, sha256},
+{height, root, chunks, bytes}], name}`: the full copy by its chunks at the
+store (and its index's hash), then the changes. A reader takes any number
+of parts, fetches and checks all of them before it writes, applies them in
+order, and compares the root with the anchored one after the last. Each
+snapshot is made on the full copy and not on the one before it, so two
+parts are the most this sequencer writes, and it makes a full copy again
+when
+
+- the changed pages are half as many as the full copy's,
+- the full copy is 7 days old,
+- a reader was granted or revoked since: one granted could not open it, or
+- it does not know which pages changed: `<db>-hpplite-base` beside the
+  database, with the full copy's page hashes (32 bytes a page), is gone, is
+  damaged or is of another snapshot, as on a new host.
+
+A reader before v0.14.0 refuses an index in parts ("its index is
+malformed") and replays from batch 1, or on a pruned history from the
+oldest snapshot kept, which is always a full copy: right, and slower. So
+upgrade the readers first, then the sequencer. And with `keep=`, do not go back to
+an older sequencer once a snapshot in parts was made: it could prune the
+full copy that one needs.
+
 Once the chain has the anchor the sequencer says so on stderr, once for
 each snapshot made (#448): `hpplite: snapshot at height N: B bytes, in the
-anchor of batches F-T`. `snapshot_height` in `hpplite_status` is the newest
+anchor of batches F-T`, and for one made on a full copy `B bytes, the
+changes since the full copy at height H, in the anchor of ...`. `snapshot_height` in `hpplite_status` is the newest
 one the anchors name, NULL for none. The sidecar's `_hpplite_snapshots` is
 no list of them: it holds the older ones `keep=` still keeps, and is empty
 while there is one.
@@ -988,8 +1015,10 @@ name the oldest snapshot still kept (`"earliest": {...}`, #257: where a
 verifier starts when batch 1 is pruned; the snapshots between it and the
 latest are the sequencer's own list, in its sidecar's `_hpplite_snapshots`),
 and at each anchor the sequencer signs a `Prune` (hpplite-store/2) at the
-height of the newest snapshot it made that is at least
-`keep` old - decided before that anchor's manifest is written, so it names
+height of the newest full copy among its snapshots that is at least
+`keep` old (#450: a snapshot in parts needs the one it is made on, so what
+is kept goes back up to 7 days further than `keep`, a full copy's longest
+use) - decided before that anchor's manifest is written, so it names
 only what is kept (#227), sent once the chain has accepted the anchor, so
 an anchor the chain refuses leaves the store as the manifest on chain
 describes it (#238) - and the store deletes the bucket's batches, names
@@ -997,11 +1026,12 @@ and older snapshots below it, never on its own judgement. Batch 1, which
 names a `dbname=` database (#160), goes too: the index's `name` - the name
 sealed like a batch, as a page batch with no pages - is where a named
 lookup finds it then (#226). The bucket then holds the database about once per
-snapshot kept plus the window's batches. With `keep=all` (the default)
+full copy kept, what changed since it for each snapshot between, and the
+window's batches. With `keep=all` (the default)
 nothing is pruned and snapshots only speed replicas up - and each one
 stays in the bucket, paid for, the replaced ones named by nothing (#242):
-`snapshot=` without `keep=` multiplies the bucket by the number of
-snapshots made, so give it a `keep=` unless the history must stay whole.
+`snapshot=` without `keep=` adds to the bucket with every snapshot
+made, so give it a `keep=` unless the history must stay whole.
 
 Each batch is also stored **under its rollup's name**, `<da contract hex>-<height>`,
 with the sequencer's EIP-712 `Batch` signature appended (#165: the one
@@ -1158,7 +1188,7 @@ back to a moment and written from there, on its own rollup:
     kill -USR2 <the sequencer's pid>              # with a long anchor=: the heights up to now are anchored (#396)
     hpplite-verify '<uri>' --at <time> --keep <dir>
     # stop the application and its sequencer
-    rm -f app.db app.db-wal app.db-shm app.db-hpplite.db*
+    rm -f app.db app.db-wal app.db-shm app.db-hpplite.db* app.db-hpplite-base
     cp <dir>/rebuilt.db app.db
     hpplite-sequencer app.db '<params>&adopt=on'  # this one start; the next is an ordinary one
 

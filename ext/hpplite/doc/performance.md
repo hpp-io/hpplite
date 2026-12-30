@@ -366,6 +366,21 @@ Costs:
 
 Reproduce: `ctest -R test_memory`; `build_mock/snapshot_bench --mb 200 --store operators/store`.
 
+### Only what changed since the full copy (2026-12-30, #450)
+
+The same bench, the same 200 MB: the first snapshot is a full copy; then one row in a hundred is changed and the next
+anchor makes a second; then a new replica starts from the two.
+
+| | Bytes put | Wall | The node's CPU | Added to the peak RSS |
+|---|---|---|---|---|
+| The full copy | 206.3 MB | 735.9 s | 6.5 s | +0 MB |
+| 1% of the rows changed | 2.06 MB | 7.5 s | 0.1 s | +0 MB |
+| A replica from the two | | 3.9 s | 3.5 s | +0 MB |
+
+- **The cost follows the pages changed,** not the database: a hundredth of the rows, a hundredth of the bytes. Rows changed all over small rows touch more pages than their share, so a real load saves less than this bench of one row a page.
+- **The wall is the reference store's,** which hashes in Python; it is no measure of a canonical store.
+- **At half the pages changed,** or when the full copy is 7 days old, the next snapshot is a full copy again.
+
 ## A rebuild's time on a long history (2026-11-21, #391)
 
 How long a rebuild to a point takes: `tests/bench/rebuild_bench.c` writes a small, busy database (5 MB, two rows
@@ -437,6 +452,10 @@ a month), not measured; the sizes are the upper bound, a database that does not 
 
 A snapshot is a put for every 8 MiB of the deflated database and one for its index, and its bytes are held until an
 anchor with `keep=` prunes behind a newer one.
+
+The table is for full copies, as every snapshot was before v0.14.0. Since #450 a snapshot between two full copies holds
+only the pages changed since the first of them, so the table is the most a rollup pays, and one that changes little pays
+near a full copy a week.
 
 | Database | Puts a snapshot | Its write fees | Held a month, each | `snapshot=24h`, `keep=30d` (about 30 held) | `snapshot=6h`, `keep=30d` (about 120 held) |
 |---|---|---|---|---|---|

@@ -41,8 +41,9 @@ typedef struct HppliteSigner {
     unsigned char address[20];
 } HppliteSigner;
 
-/* a snapshot an anchor's manifest names (#221) */
-typedef struct HppliteSnapRef { uint64_t height; char index[64]; unsigned char sha[32]; int64_t at; } HppliteSnapRef;
+/* a snapshot an anchor's manifest names (#221). base: the full copy it is made on (#450), its own height when it is one */
+#define HPPLITE_SNAP_BASE_UNKNOWN UINT64_MAX
+typedef struct HppliteSnapRef { uint64_t height; char index[64]; unsigned char sha[32]; int64_t at; uint64_t base; } HppliteSnapRef;
 
 typedef struct HppliteNodeConfig {
     /* Identity */
@@ -238,6 +239,11 @@ typedef struct HppliteNode {
     int warnedLongLog;
     int64_t progressMs;             /* a history being read says how far it is this often (#445) */
     unsigned char snapRoot[32];     /* the latest snapshot's root */
+    uint64_t snapBase;              /* the full copy the latest snapshot is made on (#450): its own height, or an earlier one's; HPPLITE_SNAP_BASE_UNKNOWN */
+    unsigned char snapBaseSha[32];  /* ...and the sha-256 of that one's index */
+    char *snapFull;                 /* the index of a full copy made here, until the chain has its anchor and the base file is written */
+    uint64_t snapFullHeight;
+    int64_t fullCopyAge;            /* a full copy this old (seconds) is not built on: the next snapshot is a new one (#450) */
     HppliteSnapRef spare;           /* a snapshot made for an anchor the chain refused (#237): reused when the retry anchors the same height and root */
     unsigned char spareRoot[32];
     uint64_t snapBytes;             /* the bytes of the last one made here, for the line that says it (#448) */

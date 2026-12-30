@@ -57,9 +57,13 @@ void hpplite_pagemode_failed(HpplitePageMode *pm);
 int hpplite_pagemode_image(HpplitePageMode *pm, unsigned char **ppBytes, size_t *pLen, unsigned char root[32]);
 /* The image streamed (#364: never whole in memory): _begin says its length and root (SQLITE_BUSY: a whole file still
 ** queued); _stream hands its bytes to xOut in order - the header, every page from the posted file a few at a time,
-** the trailer (nonzero from xOut: SQLITE_ABORT). The same bytes as hpplite_pagemode_image's */
-int hpplite_pagemode_image_begin(HpplitePageMode *pm, uint64_t *pLen, unsigned char root[32]);
-int hpplite_pagemode_image_stream(HpplitePageMode *pm, int (*xOut)(void *, const unsigned char *, size_t), void *pArg);
+** the trailer (nonzero from xOut: SQLITE_ABORT). The same bytes as hpplite_pagemode_image's.
+** With the nBase page hashes of an earlier state (#450): only the pages that differ from it, each whole; *pnPages says
+** how many. aBase NULL: every page */
+int hpplite_pagemode_image_begin(HpplitePageMode *pm, const unsigned char *aBase, unsigned nBase, uint64_t *pLen, unsigned *pnPages, unsigned char root[32]);
+int hpplite_pagemode_image_stream(HpplitePageMode *pm, const unsigned char *aBase, unsigned nBase, int (*xOut)(void *, const unsigned char *, size_t), void *pArg);
+/* the page hashes of the last finalized batch's state, 32 bytes each (the page mode's own: until the next batch) */
+const unsigned char *hpplite_pagemode_leaves(HpplitePageMode *pm, unsigned *pn);
 /* the root after the last finalized batch */
 void hpplite_pagemode_root(HpplitePageMode *pm, unsigned char out[32]);
 int hpplite_pagemode_page_size(HpplitePageMode *pm);

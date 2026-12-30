@@ -748,6 +748,235 @@ static int manifest_names_snapshot(HppliteL1 *l1, HppliteStore *rs, uint64_t to,
     return found;
 }
 
+/* A snapshot's index read back: its parts (#450; 1 when it is one full copy, its chunks at the top), the first one's
+** height and the bytes of the last; -1 unreadable, or not in either form */
+static int index_parts(HppliteStore *rs, const char *zIndex, uint64_t *pBase, double *pLastBytes) {
+    size_t n = 0;
+    uint8_t *text = hpplite_store_get(rs, zIndex, &n);
+    cJSON *ix = text ? cJSON_ParseWithLength((const char *)text, n) : NULL;
+    cJSON *parts = ix ? cJSON_GetObjectItemCaseSensitive(ix, "parts") : NULL, *chunks = ix ? cJSON_GetObjectItemCaseSensitive(ix, "chunks") : NULL, *p;
+    int k = -1;
+    free(text);
+    if (cJSON_IsArray(parts) && !chunks) {                       /* no chunks at the top: a reader before #450 refuses it */
+        k = cJSON_GetArraySize(parts);
+        p = cJSON_GetArrayItem(parts, 0);
+        *pBase = (uint64_t)cJSON_GetObjectItemCaseSensitive(p, "height")->valuedouble;
+        *pLastBytes = cJSON_GetObjectItemCaseSensitive(cJSON_GetArrayItem(parts, k - 1), "bytes")->valuedouble;
+    } else if (cJSON_IsArray(chunks) && !parts) {
+        k = 1;
+        *pBase = (uint64_t)cJSON_GetObjectItemCaseSensitive(ix, "height")->valuedouble;
+        *pLastBytes = cJSON_GetObjectItemCaseSensitive(ix, "bytes")->valuedouble;
+    }
+    cJSON_Delete(ix);
+    return k;
+}
+
+/* the last snapshot a second older: ages are in whole seconds, so with snapshot=1ms one is due at each anchor */
+static uint64_t anchor_due(HppliteNode *w) { w->snapAt--; return hpplite_node_anchor(w); }
+
+/* one statement, its batch, its anchor; the snapshot the anchor names: its parts, the first one's height */
+static int snap_step(HppliteNode *w, HppliteL1 *l1, HppliteStore *rs, const char *zSql, uint64_t *pAt, uint64_t *pBase, double *pBytes) {
+    uint64_t a, h = 0;
+    char zIndex[64];
+    *pAt = *pBase = 0; *pBytes = 0;
+    hpplite_node_exec(w, zSql, NULL);
+    if (hpplite_node_flush_batch(w) < 1) { printf("(flush: %s) ", status_text(w->db, "last_error")); return -1; }
+    a = anchor_due(w);
+    if (a == 0 || range_snapshot(l1, rs, a, &h, zIndex) != 0) { printf("(anchor %llu: %s) ", (unsigned long long)a, status_text(w->db, "last_error")); return -1; }
+    *pAt = h;
+    return h == a ? index_parts(rs, zIndex, pBase, pBytes) : -1;
+}
+
+/* a new replica from the snapshot the last anchor names: at the sequencer's root, and from that height */
+static int replica_same(HppliteNode *w, HppliteL1 *l1, const char *url, const unsigned char *key, const char *zFile, uint64_t at) {
+    TestNodeOpts so = { .storeUrl = url, .verifyOnly = 1, .fromSnapshot = 1, .nodeId = "parts_r", .privkey = key };
+    HppliteNode *r = test_open_node(tpath(zFile), l1, &so);
+    int same = r ? same_root(w, r) && count_rows(r->db, "t") == count_rows(w->db, "t") : 0;
+    sqlite3_int64 snap = r ? status_int(r->db, "snapshot_height") : -1, cmp = r ? status_int(r->db, "roots_compared") : -1;
+    char ck[64] = "";
+    int whole;
+    if (r) text_of(r->db, "PRAGMA integrity_check", ck, sizeof ck);
+    whole = strcmp(ck, "ok") == 0;
+    if (r) { r->l1 = NULL; hpplite_node_destroy(r); }
+    if (!same || !whole || snap != (sqlite3_int64)at) { printf("(replica: same %d, whole %d, snapshot %lld, roots compared %lld) ", same, whole, (long long)snap, (long long)cmp); return 0; }
+    return 1;
+}
+
+/* 6c''. A snapshot in parts (#450): after a full copy, one of the pages changed since */
+static void test_snapshot_parts(const char *url) {
+    TEST("snapshots: after a full copy, the next is that copy and the pages changed since (#450); over a restart, a file that shrank and grew again; a full copy again once half the pages changed, once it is old, for a new reader, and when what changed is not known");
+    static const unsigned char kseq[32] = { [31] = 0x48 };
+    HppliteL1 *l1 = hpplite_l1_create_mock();
+    TestNodeOpts o = { .storeUrl = url, .nodeId = "parts_w", .privkey = kseq, .snapshotMs = 1 };
+    HppliteNode *w = test_open_node(tpath("pa_w.db"), l1, &o);
+    HppliteStore *rs;
+    uint64_t at, base, full;
+    double fullBytes, bytes;
+    int k;
+    const char *why = NULL;
+    if (!w) FAIL("open");
+    rs = hpplite_store_open(url, NULL, 0);
+    hpplite_node_exec(w, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)", NULL);
+    k = snap_step(w, l1, rs, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 100) INSERT INTO t(v) SELECT randomblob(3000) FROM n", &full, &base, &fullBytes);
+    if (k != 1 || base != full) { printf("(%d parts) ", k); why = "the first snapshot is a full copy"; goto done; }
+    k = snap_step(w, l1, rs, "UPDATE t SET v = randomblob(3000) WHERE id = 50", &at, &base, &bytes);
+    printf("(full copy %.0f bytes, then %d parts, the last %.0f bytes) ", fullBytes, k, bytes);
+    if (k != 2 || base != full || bytes > fullBytes / 10) { why = "the second is the full copy and a small part"; goto done; }
+    if (!replica_same(w, l1, url, kseq, "pa_r1.db", at)) { why = "a replica from two parts"; goto done; }
+    /* a restart: what changed since the full copy is still known */
+    w->ownsL1 = 0; hpplite_node_destroy(w);
+    w = test_open_node(tpath("pa_w.db"), l1, &o);
+    if (!w) { why = "reopen"; goto done; }
+    sleep(1);                                   /* the last snapshot's age is read from the chain */
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'short' WHERE id = 51", &at, &base, &bytes);
+    if (k != 2 || base != full) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "after a restart, still a part on the full copy"; goto done; }
+    if (!replica_same(w, l1, url, kseq, "pa_r2.db", at)) { why = "a replica from two parts, the second one's changes both"; goto done; }
+    /* shorter than the full copy, then longer again */
+    k = snap_step(w, l1, rs, "DELETE FROM t WHERE id > 80; VACUUM", &at, &base, &bytes);
+    if (k != 2 || base != full || !replica_same(w, l1, url, kseq, "pa_r3.db", at)) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "a file that shrank"; goto done; }
+    k = snap_step(w, l1, rs, "INSERT INTO t(id, v) VALUES(200, randomblob(20000))", &at, &base, &bytes);
+    if (k != 2 || base != full || !replica_same(w, l1, url, kseq, "pa_r4.db", at)) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "a file that grew again"; goto done; }
+    /* half of it changed */
+    k = snap_step(w, l1, rs, "UPDATE t SET v = randomblob(3000) WHERE id <= 60", &at, &base, &bytes);
+    if (k != 1 || base != at) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "half of the pages changed: a full copy"; goto done; }
+    full = at;
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'a' WHERE id = 1", &at, &base, &bytes);
+    if (k != 2 || base != full || !replica_same(w, l1, url, kseq, "pa_r5.db", at)) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "and a part on that one"; goto done; }
+    /* an old one */
+    w->fullCopyAge = 0;
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'b' WHERE id = 1", &at, &base, &bytes);
+    w->fullCopyAge = 7 * 86400;
+    if (k != 1 || base != at) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "an old full copy: a new one"; goto done; }
+    full = at;
+    /* a reader granted since could not open the full copy */
+    k = snap_step(w, l1, rs, "SELECT hpplite_grant('0x0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798'); UPDATE t SET v = 'c' WHERE id = 1", &at, &base, &bytes);
+    if (k != 1 || base != at) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "a new reader: a full copy it can open"; goto done; }
+    full = at;
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'd' WHERE id = 1", &at, &base, &bytes);
+    if (k != 2 || base != full || !replica_same(w, l1, url, kseq, "pa_r6.db", at)) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "sealed to two, a part on it"; goto done; }
+    /* what the full copy was is lost, then spoilt */
+    unlink(tpath("pa_w.db-hpplite-base"));
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'e' WHERE id = 1", &at, &base, &bytes);
+    if (k != 1 || base != at) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "what changed is not known: a full copy"; goto done; }
+    {
+        FILE *f = fopen(tpath("pa_w.db-hpplite-base"), "r+b");
+        int c;
+        if (!f) { why = "the full copy's page hashes beside the file"; goto done; }
+        fseek(f, -100, SEEK_END); c = fgetc(f); fseek(f, -1, SEEK_CUR); fputc(c ^ 1, f); fclose(f);
+    }
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'f' WHERE id = 1", &at, &base, &bytes);
+    if (k != 1 || base != at || !replica_same(w, l1, url, kseq, "pa_r7.db", at)) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "one page hash wrong: a full copy"; goto done; }
+done:
+    if (w) { w->ownsL1 = 0; hpplite_node_destroy(w); }
+    hpplite_store_close(rs);
+    hpplite_l1_disconnect(l1);
+    if (why) FAIL(why);
+    PASS();
+}
+
+/* 6c3. The chain refuses an anchor (#450): a full copy no anchor names is no base, and the one before stays it */
+static void test_snapshot_parts_refused(const char *url) {
+    TEST("snapshots: an anchor refused with a part made, then with a full copy made (#450): the retry names each, and the next part is on the full copy the chain names");
+    static const unsigned char kseq[32] = { [31] = 0x49 };
+    HppliteL1 *l1 = hpplite_l1_create_mock();
+    TestNodeOpts o = { .storeUrl = url, .nodeId = "ref_w", .privkey = kseq, .snapshotMs = 1 };
+    HppliteNode *w = test_open_node(tpath("rf_w.db"), l1, &o);
+    HppliteStore *rs;
+    uint64_t at, base, full, h;
+    double bytes;
+    char zIndex[64];
+    int k;
+    const char *why = NULL;
+    if (!w) FAIL("open");
+    rs = hpplite_store_open(url, NULL, 0);
+    hpplite_node_exec(w, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)", NULL);
+    k = snap_step(w, l1, rs, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) INSERT INTO t(v) SELECT randomblob(3000) FROM n", &full, &base, &bytes);
+    if (k != 1) { why = "the full copy"; goto done; }
+    hpplite_node_exec(w, "UPDATE t SET v = 'a' WHERE id = 1", NULL); hpplite_node_flush_batch(w);
+    hpplite_l1_mock_set_fail_submit(l1, 1);
+    if (anchor_due(w) > full) { why = "the mock should refuse this anchor"; goto done; }
+    hpplite_l1_mock_set_fail_submit(l1, 0);
+    at = anchor_due(w);
+    if (range_snapshot(l1, rs, at, &h, zIndex) != 0 || h != at || index_parts(rs, zIndex, &base, &bytes) != 2 || base != full) { why = "the retry names the part made, on the full copy"; goto done; }
+    if (!replica_same(w, l1, url, kseq, "rf_r1.db", at)) { why = "a replica from it"; goto done; }
+    /* a full copy refused, and another batch before the retry: nothing names the refused one */
+    w->fullCopyAge = 0;
+    hpplite_node_exec(w, "UPDATE t SET v = 'b' WHERE id = 2", NULL); hpplite_node_flush_batch(w);
+    hpplite_l1_mock_set_fail_submit(l1, 1);
+    if (anchor_due(w) > at) { why = "the mock should refuse this anchor too"; goto done; }
+    hpplite_l1_mock_set_fail_submit(l1, 0);
+    w->fullCopyAge = 7 * 86400;
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'c' WHERE id = 3", &at, &base, &bytes);
+    if (k != 2 || base != full || !replica_same(w, l1, url, kseq, "rf_r2.db", at)) { printf("(%d parts from %llu) ", k, (unsigned long long)base); why = "a part on the full copy the chain names, not on the refused one"; goto done; }
+    /* a full copy refused, and the retry at the same height: it is the base from then on */
+    w->fullCopyAge = 0;
+    hpplite_node_exec(w, "UPDATE t SET v = 'd' WHERE id = 4", NULL); hpplite_node_flush_batch(w);
+    hpplite_l1_mock_set_fail_submit(l1, 1);
+    if (anchor_due(w) > at) { why = "the mock should refuse the third"; goto done; }
+    hpplite_l1_mock_set_fail_submit(l1, 0);
+    full = anchor_due(w);
+    w->fullCopyAge = 7 * 86400;
+    if (range_snapshot(l1, rs, full, &h, zIndex) != 0 || h != full || index_parts(rs, zIndex, &base, &bytes) != 1) { why = "the retry names the full copy made"; goto done; }
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'e' WHERE id = 5", &at, &base, &bytes);
+    if (k != 2 || base != full || !replica_same(w, l1, url, kseq, "rf_r3.db", at)) { printf("(%d parts from %llu, the full copy at %llu) ", k, (unsigned long long)base, (unsigned long long)full); why = "a part on it"; goto done; }
+done:
+    w->ownsL1 = 0; hpplite_node_destroy(w);
+    hpplite_store_close(rs);
+    hpplite_l1_disconnect(l1);
+    if (why) FAIL(why);
+    PASS();
+}
+
+/* 6d1. keep= and parts (#450): a prune is at a full copy, never past one a snapshot kept is made of */
+static void test_keep_parts(const char *url) {
+    TEST("keep=: a snapshot in parts older than keep prunes nothing past its full copy (#450), after a restart too; a newer full copy as old lets both go; earliest is always a full copy");
+    static const unsigned char kseq[32] = { [31] = 0x4a };
+    HppliteL1 *l1 = hpplite_l1_create_mock();
+    TestNodeOpts o = { .storeUrl = url, .nodeId = "kpp_w", .privkey = kseq, .snapshotMs = 1, .keepSeconds = 2 };
+    HppliteNode *w = test_open_node(tpath("kpp_w.db"), l1, &o);
+    HppliteStore *rs;
+    uint64_t at, base, full, full2, part, h;
+    double bytes;
+    char b1[128], zFull[64], zPart[64];
+    int k;
+    const char *why = NULL;
+    if (!w) FAIL("open");
+    rs = hpplite_store_open(url, NULL, 0);
+    hpplite_node_exec(w, "CREATE TABLE t(id INTEGER PRIMARY KEY, v)", NULL); hpplite_node_flush_batch(w);
+    k = snap_step(w, l1, rs, "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 60) INSERT INTO t(v) SELECT randomblob(3000) FROM n", &full, &base, &bytes);
+    if (k != 1 || range_snapshot(l1, rs, full, &h, zFull) != 0 || range_batch_ref(l1, rs, full, 1, b1) != 0) { why = "the full copy"; goto done; }
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'a' WHERE id = 1", &part, &base, &bytes);
+    if (k != 2 || range_snapshot(l1, rs, part, &h, zPart) != 0) { printf("(%d parts) ", k); why = "a part on it"; goto done; }
+    sleep(3);
+    w->ownsL1 = 0; hpplite_node_destroy(w);
+    w = test_open_node(tpath("kpp_w.db"), l1, &o);
+    if (!w) { why = "reopen"; goto done; }
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'b' WHERE id = 2", &at, &base, &bytes);
+    printf("(earliest %lld, the full copy at %llu) ", range_earliest(l1, rs, at), (unsigned long long)full);
+    if (k != 2 || base != full || range_earliest(l1, rs, at) != (long long)full || store_has(rs, b1) || !store_has(rs, zFull) || !store_has(rs, zPart)) {
+        printf("(%d parts from %llu; batch 1 %d, the full copy %d, the part %d) ", k, (unsigned long long)base, store_has(rs, b1), store_has(rs, zFull), store_has(rs, zPart));
+        why = "both older than keep: pruned below the full copy, which stays"; goto done;
+    }
+    if (!replica_same(w, l1, url, kseq, "kpp_r1.db", at)) { why = "a replica after that prune"; goto done; }
+    w->fullCopyAge = 0;
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'c' WHERE id = 3", &full2, &base, &bytes);
+    w->fullCopyAge = 7 * 86400;
+    if (k != 1 || range_earliest(l1, rs, full2) != (long long)full || !store_has(rs, zFull)) { why = "a new full copy: the old one stays while keep covers it"; goto done; }
+    sleep(3);
+    k = snap_step(w, l1, rs, "UPDATE t SET v = 'd' WHERE id = 4", &at, &base, &bytes);
+    if (k != 2 || base != full2 || range_earliest(l1, rs, at) != (long long)full2 || store_has(rs, zFull) || store_has(rs, zPart)) {
+        printf("(%d parts from %llu, earliest %lld; the first full copy %d, its part %d) ", k, (unsigned long long)base, range_earliest(l1, rs, at), store_has(rs, zFull), store_has(rs, zPart));
+        why = "the newer full copy older than keep: the first and its parts go"; goto done;
+    }
+    if (!replica_same(w, l1, url, kseq, "kpp_r2.db", at)) { why = "a replica after the second prune"; goto done; }
+done:
+    if (w) { w->ownsL1 = 0; hpplite_node_destroy(w); }
+    hpplite_store_close(rs);
+    hpplite_l1_disconnect(l1);
+    if (why) FAIL(why);
+    PASS();
+}
+
 /* what a listing gave (#397) */
 typedef struct { HppliteListed e[32]; int n; } Listed;
 static int listed_add(void *arg, const HppliteListed *b) { Listed *l = arg; if (l->n < 32) l->e[l->n] = *b; l->n++; return 0; }
@@ -3674,6 +3903,9 @@ int main(int argc, char **argv) {
     test_snapshot_due(url);
     test_snapshot_replica(url);
     test_snapshot_chunks(url);
+    test_snapshot_parts(url);
+    test_snapshot_parts_refused(url);
+    test_keep_parts(url);
     test_keep(url);
     test_list(url);
     test_store_down_at_open(dir);

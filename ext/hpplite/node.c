@@ -179,6 +179,7 @@ static int node_init_common(HppliteNode *node, const HppliteNodeConfig *config) 
     node->config.batchIntervalMs = config->batchIntervalMs;
     node->config.maxBatchBytes = config->maxBatchBytes ? config->maxBatchBytes : 128 * 1024;
     node->progressMs = 10000;
+    node->fullCopyAge = 7 * 86400;                  /* #450 */
     node->longLog = 10000;                          /* some 4 minutes of a rebuild, at the 40 batches a second measured on Sepolia (#447) */
     node->config.chainId = config->chainId;
     node->config.maxTxBytes = config->maxTxBytes;
@@ -1162,6 +1163,7 @@ void hpplite_node_destroy(HppliteNode *node) {
     node_ahead_ranges_clear(node, UINT64_MAX);
     free(node->softChain);
     free(node->aEarlier);
+    free(node->snapFull);
     free(node->zAnchorRef);
     node->zAnchorRef = NULL;
 
@@ -2008,6 +2010,7 @@ static int node_apply_pagesrc(HppliteNode *node, const HppliteBatch *batch, Hppl
         const unsigned char *rBody = NULL;
         sqlite3_int64 off;
         if (src->xNext(src, &rPgno, &rFlags, &rBody) != 1) { rc = SQLITE_CORRUPT; break; }
+        if (node->snapApply && (rFlags != HPPLITE_PAGE_FULL || rPgno > b->commitSize)) { rc = SQLITE_CORRUPT; break; }   /* a snapshot's pages are whole, and in the file */
         off = (sqlite3_int64)(rPgno - 1) * (sqlite3_int64)b->pageSize;
         if (rFlags & HPPLITE_PAGE_DIFF) {
             rc = pf->pMethods->xRead(pf, page, (int)b->pageSize, off);
@@ -2097,7 +2100,7 @@ static int node_apply_pagesrc(HppliteNode *node, const HppliteBatch *batch, Hppl
     }
     node->ctx->rootCmpHeight = batch->height;          /* for the verifier: compared with the on-chain checkpoint (#5) */
     memcpy(node->ctx->rootCmp, b->root, 32);
-    if (node->snapApply) rc = hppliteSetMetaAt(node->ctx, batch->height, node->snapBlock, node->snapChain, b->root);   /* a snapshot: the bookkeeping at its height (#222) */
+    if (node->snapApply) { if (!b->bMore) rc = hppliteSetMetaAt(node->ctx, batch->height, node->snapBlock, node->snapChain, b->root); }   /* a snapshot: the bookkeeping at its height (#222), once its last part is in (#450) */
     else rc = hppliteAdvanceMetaPages(node->ctx, batch->height, batch->pPosted, batch->nPosted, b->root, b->bMore);   /* the posted bytes: the chain hash (#33) */
     hpplite_pagebatch_free(b);
     return rc;
@@ -2317,7 +2320,7 @@ static int node_manifest_snapshot(const cJSON *m, uint64_t *pHeight, char zIndex
 
 /* The older snapshots still kept (#223): the sequencer's own list, oldest first, in the sidecar's _hpplite_snapshots
 ** (#257) - a restart on this file has it; the manifest names only the latest and the oldest. */
-static int node_earlier_push(HppliteNode *node, uint64_t height, const char *zIndex, const unsigned char sha[32], int64_t at) {
+static int node_earlier_push(HppliteNode *node, uint64_t height, const char *zIndex, const unsigned char sha[32], int64_t at, uint64_t base) {
     HppliteSnapRef *e;
     if (node->nEarlier == node->nEarlierAlloc) {
         int n = node->nEarlierAlloc ? node->nEarlierAlloc * 2 : 8;
@@ -2331,6 +2334,7 @@ static int node_earlier_push(HppliteNode *node, uint64_t height, const char *zIn
     snprintf(e->index, sizeof e->index, "%s", zIndex);
     memcpy(e->sha, sha, 32);
     e->at = at;
+    e->base = base;
     return 0;
 }
 /* the list from the sidecar, oldest first; entries below `floor` are gone from the store (a prune this file did not
@@ -2339,12 +2343,12 @@ static void node_snapshots_load(HppliteNode *node, uint64_t floor) {
     sqlite3_stmt *q = NULL;
     node->nEarlier = 0;
     if (!node->ctx || !node->ctx->bkDb) return;
-    if (sqlite3_prepare_v2(node->ctx->bkDb, "SELECT height, idx, sha, at FROM _hpplite_snapshots WHERE height >= ?1 ORDER BY height", -1, &q, NULL) != SQLITE_OK) return;
+    if (sqlite3_prepare_v2(node->ctx->bkDb, "SELECT height, idx, sha, at, CASE base WHEN 0 THEN height ELSE base END FROM _hpplite_snapshots WHERE height >= ?1 ORDER BY height", -1, &q, NULL) != SQLITE_OK) return;
     sqlite3_bind_int64(q, 1, (sqlite3_int64)floor);
     while (sqlite3_step(q) == SQLITE_ROW) {
         const char *ix = (const char *)sqlite3_column_text(q, 1);
         if (ix && sqlite3_column_bytes(q, 2) == 32 && strlen(ix) < 64)
-            node_earlier_push(node, (uint64_t)sqlite3_column_int64(q, 0), ix, sqlite3_column_blob(q, 2), sqlite3_column_int64(q, 3));
+            node_earlier_push(node, (uint64_t)sqlite3_column_int64(q, 0), ix, sqlite3_column_blob(q, 2), sqlite3_column_int64(q, 3), (uint64_t)sqlite3_column_int64(q, 4));
     }
     sqlite3_finalize(q);
 }
@@ -2353,12 +2357,13 @@ static void node_snapshots_save(HppliteNode *node) {
     int i;
     if (!node->ctx || !node->ctx->bkDb) return;
     sqlite3_exec(node->ctx->bkDb, "DELETE FROM _hpplite_snapshots", NULL, NULL, NULL);
-    if (sqlite3_prepare_v2(node->ctx->bkDb, "INSERT INTO _hpplite_snapshots(height, idx, sha, at) VALUES(?1, ?2, ?3, ?4)", -1, &q, NULL) != SQLITE_OK) return;
+    if (sqlite3_prepare_v2(node->ctx->bkDb, "INSERT INTO _hpplite_snapshots(height, idx, sha, at, base) VALUES(?1, ?2, ?3, ?4, ?5)", -1, &q, NULL) != SQLITE_OK) return;
     for (i = 0; i < node->nEarlier; i++) {
         sqlite3_bind_int64(q, 1, (sqlite3_int64)node->aEarlier[i].height);
         sqlite3_bind_text(q, 2, node->aEarlier[i].index, -1, SQLITE_STATIC);
         sqlite3_bind_blob(q, 3, node->aEarlier[i].sha, 32, SQLITE_STATIC);
         sqlite3_bind_int64(q, 4, (sqlite3_int64)node->aEarlier[i].at);
+        sqlite3_bind_int64(q, 5, (sqlite3_int64)node->aEarlier[i].base);
         sqlite3_step(q);
         sqlite3_reset(q);
     }
@@ -2488,47 +2493,127 @@ done:
 }
 
 /*
-** A snapshot (#221): the database as of `height` - the anchored height, the
-** last batch finalized - from the page mode's images (exact by construction,
-** no read of the live file), a page batch with every page full, compressed
-** and sealed as a batch at that height is, to the same recipients. Its bytes
-** go to the store in chunks (content puts at the height), then an index
-** naming them with the height, the root, the chain hash and the block hash
-** there; the anchor's manifest names the index. 0 made, -1 not (said once).
+** The full copy a snapshot is made on (#450), in <db>-hpplite-base: its index as the store has it, and the hash of each
+** page it holds, so that the next snapshot is the pages whose hash is another now. Written once the chain has the
+** anchor that names the full copy; what it says is used only for that one (node_base_load).
+**   "HPBASE1\n", the index's length, the pages, the page size (4 bytes each, big-endian), the readers' hash (32),
+**   the index, the page hashes (32 each), the sha-256 of all before it
 */
-static int node_make_snapshot(HppliteNode *node, uint64_t height, const unsigned char root[32]) {
-    HppliteCtx *ctx = node->ctx;
-    unsigned char imgRoot[32];
-    uint64_t imgLen = 0;
-    uint8_t encoding;
-    SnapStream ss;
-    cJSON *ix = NULL;
-    char *text = NULL, *zRef = NULL, hx[67];
-    const char *why = NULL;
-    int rc = -1, prc;
-    memset(&ss, 0, sizeof ss);
-    if (!node->pm) why = "the rollup is not in page mode (capture=pages)";
-    else if (ctx->blockHeight != height + 1 || ctx->openTxnId) why = "a commit is cut over batches at the anchored height";
-    if (!why && (prc = hpplite_pagemode_image_begin(node->pm, &imgLen, imgRoot)) != SQLITE_OK) why = prc == SQLITE_BUSY ? "the whole file is still queued" : "the image could not be built";
-    if (!why && memcmp(imgRoot, root, 32) != 0) why = "the image's root is not the anchored one";
-    if (why) {
-        if (!node->warnedSnapshot) { fprintf(stderr, "hpplite: no snapshot at height %llu: %s\n", (unsigned long long)height, why); node->warnedSnapshot = 1; }
-        return -1;
+static int read_full(int fd, uint8_t *p, size_t n, uint64_t off);
+#define BASE_MAGIC "HPBASE1\n"
+#define BASE_HEAD (8 + 12 + 32)
+typedef struct SnapBase {
+    uint8_t *file;                      /* the file's bytes; aLeaf points into it */
+    const unsigned char *aLeaf;
+    unsigned nPages;
+    cJSON *ix;                          /* the full copy's index */
+} SnapBase;
+
+/* who a snapshot is sealed to: a reader granted later does not open a full copy from before, so its hash is kept with it */
+static int node_readers_hash(HppliteNode *node, unsigned char out[32]) {
+    uint8_t *aTo = NULL;
+    int n = node->cipher && node->config.hasPrivkey ? node_recipients(node, &aTo) : 0;
+    SHA256_CTX c;
+    unsigned char sealed = node->cipher != NULL;
+    if (node->cipher && node->config.hasPrivkey && !aTo) return -1;
+    hpplite_sha256_init(&c);
+    hpplite_sha256_update(&c, &sealed, 1);
+    if (n) hpplite_sha256_update(&c, aTo, (size_t)n * 33);
+    hpplite_sha256_final(&c, out);
+    free(aTo);
+    return 0;
+}
+static char *node_base_path(HppliteNode *node, const char *zTail) {
+    const char *zDb = sqlite3_db_filename(node->db, "main");
+    return zDb && zDb[0] ? sqlite3_mprintf("%s-hpplite-base%s", zDb, zTail) : NULL;
+}
+static void put32(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static uint32_t get32(const uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+
+/* the chain has the full copy made at node->snapFullHeight, and the page mode is still there. Not written: the next
+** snapshot is a full copy again, no worse */
+static void node_base_save(HppliteNode *node, const unsigned char root[32]) {
+    unsigned char now[32];
+    unsigned nPages = 0;
+    const unsigned char *aLeaf = hpplite_pagemode_leaves(node->pm, &nPages);
+    size_t nText = strlen(node->snapFull), at = 0, len = BASE_HEAD + nText + (size_t)nPages * 32 + 32;
+    char *zTmp = node_base_path(node, "-tmp"), *zFile = node_base_path(node, "");
+    uint8_t *b = malloc(len);
+    int fd = -1, ok = 0;
+    hpplite_pagemode_root(node->pm, now);
+    if (zTmp && zFile && b && aLeaf && memcmp(now, root, 32) == 0) {
+        memcpy(b, BASE_MAGIC, 8);
+        put32(b + 8, (uint32_t)nText); put32(b + 12, nPages); put32(b + 16, (uint32_t)hpplite_pagemode_page_size(node->pm));
+        if (node_readers_hash(node, b + 20) == 0) {
+            memcpy(b + BASE_HEAD, node->snapFull, nText);
+            memcpy(b + BASE_HEAD + nText, aLeaf, (size_t)nPages * 32);
+            hpplite_sha256(b, len - 32, b + len - 32);
+            fd = open(zTmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+        }
+        while (fd >= 0 && at < len) {
+            ssize_t k = write(fd, b + at, len - at);
+            if (k <= 0) break;
+            at += (size_t)k;
+        }
+        ok = fd >= 0 && at == len && fsync(fd) == 0;
+        if (fd >= 0 && close(fd) != 0) ok = 0;
+        if (ok && rename(zTmp, zFile) != 0) ok = 0;
+        if (!ok && fd >= 0) unlink(zTmp);
     }
+    if (!ok) fprintf(stderr, "hpplite: snapshot at height %llu: its page hashes could not be kept beside the database: the next snapshot is a full copy again\n", (unsigned long long)node->snapFullHeight);
+    free(b);
+    sqlite3_free(zTmp); sqlite3_free(zFile);
+}
+
+static void node_base_free(SnapBase *b) { free(b->file); cJSON_Delete(b->ix); memset(b, 0, sizeof *b); }
+
+/* The full copy the next snapshot may be made on (#450): the one the latest snapshot the chain names is made on, while
+** this file knows its pages, today's readers open it and it is not old. 1 and *b, or 0: a full copy is due */
+static int node_base_load(HppliteNode *node, SnapBase *b) {
+    char *zFile;
+    struct stat st;
+    unsigned char h[32];
+    const cJSON *jh, *jat;
+    uint32_t nText;
+    int fd, ok = 0;
+    memset(b, 0, sizeof *b);
+    if (!node->snapHeight || node->snapBase == HPPLITE_SNAP_BASE_UNKNOWN) return 0;
+    zFile = node_base_path(node, "");
+    fd = zFile ? open(zFile, O_RDONLY | O_CLOEXEC) : -1;
+    sqlite3_free(zFile);
+    if (fd < 0) return 0;
+    if (fstat(fd, &st) == 0 && st.st_size >= BASE_HEAD + 32 && (b->file = malloc((size_t)st.st_size)) && read_full(fd, b->file, (size_t)st.st_size, 0) == 0) {
+        size_t len = (size_t)st.st_size;
+        nText = get32(b->file + 8); b->nPages = get32(b->file + 12);
+        hpplite_sha256(b->file, len - 32, h);
+        if (memcmp(b->file, BASE_MAGIC, 8) == 0 && memcmp(h, b->file + len - 32, 32) == 0 && len == (size_t)BASE_HEAD + nText + (size_t)b->nPages * 32 + 32
+            && b->nPages > 0 && get32(b->file + 16) == (uint32_t)hpplite_pagemode_page_size(node->pm)
+            && node_readers_hash(node, h) == 0 && memcmp(h, b->file + 20, 32) == 0) {
+            b->aLeaf = b->file + BASE_HEAD + nText;
+            hpplite_store_sha256(b->file + BASE_HEAD, nText, h);
+            if (memcmp(h, node->snapBaseSha, 32) == 0) b->ix = cJSON_ParseWithLength((const char *)b->file + BASE_HEAD, nText);
+        }
+    }
+    close(fd);
+    jh = b->ix ? cJSON_GetObjectItemCaseSensitive(b->ix, "height") : NULL;
+    jat = b->ix ? cJSON_GetObjectItemCaseSensitive(b->ix, "at") : NULL;
+    if (cJSON_IsNumber(jh) && (uint64_t)jh->valuedouble == node->snapBase && cJSON_IsNumber(jat)
+        && (int64_t)time(NULL) - (int64_t)jat->valuedouble < node->fullCopyAge) ok = 1;
+    if (!ok) node_base_free(b);
+    return ok;
+}
+
+/* The image - all of it, or on a base (#450) the pages that differ from it - deflated, sealed at `height` and put in
+** chunks, which go to `chunks` with the bytes put. 0, or -1 */
+static int node_snapshot_put(HppliteNode *node, uint64_t height, const SnapBase *base, uint64_t imgLen, cJSON *chunks, uint64_t *pBytes) {
     /* deflated unless compression is off or the image passes the form's 4-byte length */
-    encoding = !node->config.noCompress && imgLen <= 0xFFFFFFFFull ? HPPLITE_ENCODING_DEFLATE : HPPLITE_ENCODING_NONE;
-    ss.node = node; ss.height = height;
+    uint8_t encoding = !node->config.noCompress && imgLen <= 0xFFFFFFFFull ? HPPLITE_ENCODING_DEFLATE : HPPLITE_ENCODING_NONE;
+    SnapStream ss;
+    int rc = -1;
+    memset(&ss, 0, sizeof ss);
+    ss.node = node; ss.height = height; ss.chunks = chunks;
     ss.chunk = malloc(HPPLITE_SNAPSHOT_CHUNK);
     if (!ss.chunk) goto done;
-    ix = cJSON_CreateObject();
-    cJSON_AddNumberToObject(ix, "v", 1);
-    cJSON_AddNumberToObject(ix, "height", (double)height);
-    hex32(root, hx); cJSON_AddStringToObject(ix, "root", hx);
-    hex32(ctx->chainHash, hx); cJSON_AddStringToObject(ix, "chain", hx);
-    hex32(ctx->prevBlockHash, hx); cJSON_AddStringToObject(ix, "block", hx);
-    cJSON_AddNumberToObject(ix, "at", (double)time(NULL));
-    ss.chunks = cJSON_AddArrayToObject(ix, "chunks");
-    node_store_bucket(node);
     /* the envelope's header first - per recipient, one key - or the plain form's magic before deflated bytes */
     if (node->cipher && node->config.hasPrivkey && node_recipients(node, NULL) > 1) {
         uint8_t *aTo = NULL, dek[32], *hdr = NULL;
@@ -2549,7 +2634,7 @@ static int node_make_snapshot(HppliteNode *node, uint64_t height, const unsigned
         if (snap_emit(&ss, (const uint8_t *)HPPLITE_PLAIN_MAGIC, HPPLITE_PLAIN_MAGIC_LEN) != 0) goto done;
     }
     if (encoding == HPPLITE_ENCODING_DEFLATE && !(ss.deflate = hpplite_deflate_stream_new(imgLen, 6, snap_payload, &ss))) goto done;
-    if (hpplite_pagemode_image_stream(node->pm, snap_image, &ss) != SQLITE_OK) goto done;
+    if (hpplite_pagemode_image_stream(node->pm, base ? base->aLeaf : NULL, base ? base->nPages : 0, snap_image, &ss) != SQLITE_OK) goto done;
     if (ss.deflate) { int drc = hpplite_deflate_stream_finish(ss.deflate); ss.deflate = NULL; if (drc != 0) goto done; }
     if (ss.seal) {
         uint8_t tag[16];
@@ -2557,7 +2642,79 @@ static int node_make_snapshot(HppliteNode *node, uint64_t height, const unsigned
         if (snap_emit(&ss, tag, node->cipher->tagLen) != 0) goto done;
     }
     if (snap_put_chunk(&ss) != 0) goto done;
-    cJSON_AddNumberToObject(ix, "bytes", (double)ss.total);
+    *pBytes = ss.total;
+    rc = 0;
+done:
+    hpplite_deflate_stream_free(ss.deflate); hpplite_seal_stream_free(ss.seal); free(ss.chunk);
+    return rc;
+}
+
+/*
+** A snapshot (#221): the database as of `height` - the anchored height, the
+** last batch finalized - from the page mode's images (exact by construction,
+** no read of the live file), a page batch with every page full, compressed
+** and sealed as a batch at that height is, to the same recipients. Its bytes
+** go to the store in chunks (content puts at the height), then an index
+** naming them with the height, the root, the chain hash and the block hash
+** there; the anchor's manifest names the index. 0 made, -1 not (said once).
+** With a full copy known (#450) only the pages that differ from it are put,
+** and the index names two parts: that copy, by its own chunks, and these. A
+** new full copy when they are half as many as its pages, or it is old.
+*/
+static int node_make_snapshot(HppliteNode *node, uint64_t height, const unsigned char root[32]) {
+    HppliteCtx *ctx = node->ctx;
+    unsigned char imgRoot[32];
+    uint64_t imgLen = 0, bytes = 0;
+    unsigned nPages = 0;
+    SnapBase base;
+    cJSON *ix = NULL, *chunks = NULL, *part;
+    char *text = NULL, *zRef = NULL, hx[67];
+    const char *why = NULL;
+    int rc = -1, prc, on = 0;
+    memset(&base, 0, sizeof base);
+    if (!node->pm) why = "the rollup is not in page mode (capture=pages)";
+    else if (ctx->blockHeight != height + 1 || ctx->openTxnId) why = "a commit is cut over batches at the anchored height";
+    if (!why) {
+        on = node_base_load(node, &base);
+        prc = hpplite_pagemode_image_begin(node->pm, on ? base.aLeaf : NULL, base.nPages, &imgLen, &nPages, imgRoot);
+        if (prc == SQLITE_OK && on && (uint64_t)nPages * 2 >= base.nPages) {
+            on = 0;
+            prc = hpplite_pagemode_image_begin(node->pm, NULL, 0, &imgLen, &nPages, imgRoot);
+        }
+        if (prc != SQLITE_OK) why = prc == SQLITE_BUSY ? "the whole file is still queued" : "the image could not be built";
+    }
+    if (!why && memcmp(imgRoot, root, 32) != 0) why = "the image's root is not the anchored one";
+    if (why) {
+        if (!node->warnedSnapshot) { fprintf(stderr, "hpplite: no snapshot at height %llu: %s\n", (unsigned long long)height, why); node->warnedSnapshot = 1; }
+        node_base_free(&base);
+        return -1;
+    }
+    ix = cJSON_CreateObject();
+    cJSON_AddNumberToObject(ix, "v", on ? 2 : 1);
+    cJSON_AddNumberToObject(ix, "height", (double)height);
+    hex32(root, hx); cJSON_AddStringToObject(ix, "root", hx);
+    hex32(ctx->chainHash, hx); cJSON_AddStringToObject(ix, "chain", hx);
+    hex32(ctx->prevBlockHash, hx); cJSON_AddStringToObject(ix, "block", hx);
+    cJSON_AddNumberToObject(ix, "at", (double)time(NULL));
+    part = ix;
+    if (on) {
+        /* no chunks at the top: a reader from before parts refuses the index and replays, rather than take the
+        ** changed pages for the whole */
+        static const char *const aKey[] = { "height", "root", "chunks", "bytes" };
+        cJSON *parts = cJSON_AddArrayToObject(ix, "parts"), *full = cJSON_CreateObject();
+        size_t k;
+        for (k = 0; k < sizeof aKey / sizeof aKey[0]; k++) cJSON_AddItemToObject(full, aKey[k], cJSON_DetachItemFromObjectCaseSensitive(base.ix, aKey[k]));
+        hex32(node->snapBaseSha, hx); cJSON_AddStringToObject(full, "sha256", hx);
+        cJSON_AddItemToArray(parts, full);
+        part = cJSON_CreateObject();
+        cJSON_AddNumberToObject(part, "height", (double)height);
+        hex32(root, hx); cJSON_AddStringToObject(part, "root", hx);
+        cJSON_AddItemToArray(parts, part);
+    }
+    chunks = cJSON_AddArrayToObject(part, "chunks");
+    node_store_bucket(node);
+    if (node_snapshot_put(node, height, on ? &base : NULL, imgLen, chunks, &bytes) != 0) goto done;
+    cJSON_AddNumberToObject(part, "bytes", (double)bytes);
     if (ctx->zDbName && ctx->zDbName[0]) {
         /* the database's name (#160) as batch 1 carries it, sealed: a named rollup is found by it once
         ** batch 1 is pruned (#226) - a page batch with no pages, small to read for a lookup */
@@ -2603,21 +2760,40 @@ static int node_make_snapshot(HppliteNode *node, uint64_t height, const unsigned
     hpplite_store_sha256((const uint8_t *)text, strlen(text), node->snapIndexSha);
     memcpy(node->snapRoot, root, 32);
     node->snapAt = (int64_t)time(NULL);
-    node->snapBytes = (uint64_t)ss.total;
+    node->snapBytes = bytes;
+    if (!on) {
+        node->snapBase = height;
+        memcpy(node->snapBaseSha, node->snapIndexSha, 32);
+        free(node->snapFull);
+        node->snapFull = text; text = NULL;             /* cJSON's malloc: written beside the file once the chain has it */
+        node->snapFullHeight = height;
+    }
     node->snapLooked = 1;
     node->warnedSnapshot = 0;
     rc = 0;
 done:
     /* what a snapshot that was not made leaves (#407): its chunks are content at the store, in no index */
-    if (rc != 0 && cJSON_GetArraySize(ss.chunks) > 0)
+    if (rc != 0 && cJSON_GetArraySize(chunks) > 0)
         fprintf(stderr, "hpplite: snapshot at %llu not made: %d of its chunks are at the store, named by no index, until a prune lets them go; the next anchor's snapshot begins from its first\n",
-                (unsigned long long)height, cJSON_GetArraySize(ss.chunks));
+                (unsigned long long)height, cJSON_GetArraySize(chunks));
     node->storeBalanceOk = 0;
     sqlite3_free(zRef);
     free(text);
     cJSON_Delete(ix);
-    hpplite_deflate_stream_free(ss.deflate); hpplite_seal_stream_free(ss.seal); free(ss.chunk);
+    node_base_free(&base);
     return rc;
+}
+
+/* The full copy the latest snapshot is made on (#450), from its index: itself, or the first of its parts. An index that
+** cannot be read says nothing: the next snapshot is a full copy, and no prune is at this one */
+static void node_snapshot_base(HppliteNode *node) {
+    cJSON *ix = node->store ? node_snapshot_index(node, node->snapIndex, node->snapIndexSha) : NULL;
+    const cJSON *parts = ix ? cJSON_GetObjectItemCaseSensitive(ix, "parts") : NULL, *p = parts ? cJSON_GetArrayItem(parts, 0) : NULL,
+                *h = p ? cJSON_GetObjectItemCaseSensitive(p, "height") : NULL;
+    node->snapBase = HPPLITE_SNAP_BASE_UNKNOWN;
+    if (ix && !parts) { node->snapBase = node->snapHeight; memcpy(node->snapBaseSha, node->snapIndexSha, 32); }
+    else if (cJSON_IsNumber(h) && h->valuedouble >= 1 && json_hex32(cJSON_GetObjectItemCaseSensitive(p, "sha256"), node->snapBaseSha)) node->snapBase = (uint64_t)h->valuedouble;
+    cJSON_Delete(ix);
 }
 
 static void node_prune_plan(HppliteNode *node);
@@ -2649,37 +2825,40 @@ static void node_anchor_snapshot(HppliteNode *node, cJSON *m, uint64_t lastBatch
             int named = node_manifest_snapshot_key(prev, "earliest", &eh, eIndex, &eat, eSha) == 0 && eh < node->snapHeight;
             node_snapshots_load(node, named ? eh : node->snapHeight);
             if (named && node->nEarlier == 0) {
-                node_earlier_push(node, eh, eIndex, eSha, eat);
+                node_earlier_push(node, eh, eIndex, eSha, eat, HPPLITE_SNAP_BASE_UNKNOWN);    /* no prune at it: the ones between are made on it for all this file knows (#450) */
                 fprintf(stderr, "hpplite: snapshots: this file's bookkeeping has none; the anchor's manifest names the oldest kept (%llu) and the latest (%llu) - "
                                 "any between them are kept at the store until the latest is pruned\n", (unsigned long long)eh, (unsigned long long)node->snapHeight);
             }
         }
         cJSON_Delete(prev);
+        if (node->snapHeight && (node->config.snapshotIntervalMs > 0 || node->config.keepSeconds > 0)) node_snapshot_base(node);
         node->snapLooked = 1;
     }
     /* the anchors come at their own spacing: one a moment before snapshot= is full makes it, or a multiple of anchor=
     ** would wait for the anchor after (#449): a tenth of snapshot= early, a minute at most */
     int64_t due = (int64_t)node->config.snapshotIntervalMs, early = due / 10 < 60000 ? due / 10 : 60000;
     if (due > 0 && (node->snapHeight == 0 || ((int64_t)time(NULL) - node->snapAt) * 1000 >= due - early)) {
-        uint64_t ph = node->snapHeight;
+        uint64_t ph = node->snapHeight, pBase = node->snapBase;
         char pIndex[64];
         unsigned char pSha[32];
         int64_t pAt = node->snapAt;
         int made;
         snprintf(pIndex, sizeof pIndex, "%s", node->snapIndex);
         memcpy(pSha, node->snapIndexSha, 32);
-        if (node->spare.height == to && memcmp(node->spareRoot, root, 32) == 0) {
+        if (node->spare.height == to && memcmp(node->spareRoot, root, 32) == 0 && (node->spare.base == to || node->spare.base == node->snapBase)) {
             /* the one made for the anchor the chain refused (#237): the same height and root, its bytes at the store */
             node->snapHeight = node->spare.height;
             snprintf(node->snapIndex, sizeof node->snapIndex, "%s", node->spare.index);
             memcpy(node->snapIndexSha, node->spare.sha, 32);
             memcpy(node->snapRoot, root, 32);
             node->snapAt = node->spare.at;
+            node->snapBase = node->spare.base;
+            if (node->spare.base == to) memcpy(node->snapBaseSha, node->spare.sha, 32);
             made = 0;
         } else made = node_make_snapshot(node, to, root);
         node->spare.height = 0;
         if (made == 0 && ph && node->config.keepSeconds > 0)
-            node_earlier_push(node, ph, pIndex, pSha, pAt);    /* keep= (#223): the one it replaces stays kept until a prune passes it */
+            node_earlier_push(node, ph, pIndex, pSha, pAt, pBase);    /* keep= (#223): the one it replaces stays kept until a prune passes it */
     }
     if (node->snapHeight == 0) return;
     node_prune_plan(node);                          /* keep= (#223): decided before the manifest, so it names only what is kept; sent once the chain accepts (#238) */
@@ -2711,6 +2890,7 @@ static void node_anchor_snapshot(HppliteNode *node, cJSON *m, uint64_t lastBatch
 ** not that old). The state stays provable from that snapshot on; the
 ** commitments stay on chain. A Prune the store did not take is planned again
 ** at the next anchor (the list is already without what it lets go).
+** Only at a full copy (#450): below a snapshot made on one, that one would go.
 */
 static void node_prune_plan(HppliteNode *node) {
     int64_t cutoff;
@@ -2719,8 +2899,8 @@ static void node_prune_plan(HppliteNode *node) {
     node->prunePlanned = 0;
     if (node->config.keepSeconds <= 0 || !node->store || !node->snapHeight) return;
     cutoff = (int64_t)time(NULL) - node->config.keepSeconds;
-    for (i = 0; i < node->nEarlier; i++) if (node->aEarlier[i].at <= cutoff && node->aEarlier[i].height > p) p = node->aEarlier[i].height;
-    if (node->snapAt <= cutoff && node->snapHeight > p) p = node->snapHeight;
+    for (i = 0; i < node->nEarlier; i++) if (node->aEarlier[i].at <= cutoff && node->aEarlier[i].base == node->aEarlier[i].height && node->aEarlier[i].height > p) p = node->aEarlier[i].height;
+    if (node->snapAt <= cutoff && node->snapBase == node->snapHeight && node->snapHeight > p) p = node->snapHeight;
     if (p <= node->prunedHeight) return;
     node->prunePlanned = p;
     for (i = 0, k = 0; i < node->nEarlier; i++) if (node->aEarlier[i].height >= p) node->aEarlier[k++] = node->aEarlier[i];
@@ -2908,20 +3088,85 @@ static int node_snapshot_before_stop(HppliteNode *node, uint64_t lastBatch, uint
     return found;
 }
 
+/* A snapshot's part as it is read (#450): its image in a file beside the database, the batch it is */
+#define SNAP_PARTS_MAX 64
+typedef struct SnapPart {
+    uint64_t height;                    /* what it is sealed at */
+    unsigned char root[32];             /* the state's once it is applied */
+    char *zImage;
+    int fd;                             /* the image; -1 none */
+    HpplitePageBatch *pb;
+    size_t recOff;
+} SnapPart;
+static void snap_part_free(SnapPart *p) {
+    hpplite_pagebatch_free(p->pb);
+    if (p->fd >= 0) close(p->fd);
+    if (p->zImage) { unlink(p->zImage); sqlite3_free(p->zImage); }
+    p->pb = NULL; p->fd = -1; p->zImage = NULL;
+}
+
+/* Part i of n fetched and opened: jp names its chunks and bytes, p its height and root. NULL, or why not */
+static const char *node_snapshot_part(HppliteNode *node, const cJSON *jp, int i, int n, SnapPart *p) {
+    const char *zDb = sqlite3_db_filename(node->db, "main"), *why = NULL;
+    const cJSON *chunks = cJSON_GetObjectItemCaseSensitive(jp, "chunks"), *jn = cJSON_GetObjectItemCaseSensitive(jp, "bytes"), *c;
+    char *zSealed;
+    size_t total = 0, got = 0, nHead, nTail;
+    uint64_t imgLen = 0;
+    uint8_t head[64], tail[PB_TAIL_MAX];
+    int fd;
+    if (!cJSON_IsArray(chunks) || !cJSON_IsNumber(jn)) return "its index is malformed";
+    /* the chunks to a file beside the database, one in memory at a time (#364), each checked by its sha-256 */
+    zSealed = sqlite3_mprintf("%s-hpplite-snapshot", zDb);
+    p->zImage = i ? sqlite3_mprintf("%s-hpplite-image-%d", zDb, i + 1) : sqlite3_mprintf("%s-hpplite-image", zDb);
+    fd = zSealed && p->zImage ? open(zSealed, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
+    if (fd < 0) why = "its chunks could not be kept on disk";
+    cJSON_ArrayForEach(c, chunks) {
+        const cJSON *ref = cJSON_GetObjectItemCaseSensitive(c, "ref"), *sha = cJSON_GetObjectItemCaseSensitive(c, "sha256");
+        unsigned char want[32], have[32];
+        SnapChunk sc;
+        if (why) break;
+        memset(&sc, 0, sizeof sc);
+        sc.f.fd = fd; sc.f.off = total;
+        hpplite_sha256_init(&sc.sha);
+        got = 0;
+        if (!cJSON_IsString(ref) || !json_hex32(sha, want) || hpplite_store_get_to(node->store, ref->valuestring, snap_chunk_out, &sc, &got) != 0 || sc.failed)
+            { why = sc.failed ? "its chunks could not be kept on disk" : "a chunk is not at the store, or not the one the index names"; break; }
+        hpplite_sha256_final(&sc.sha, have);
+        if (memcmp(have, want, 32) != 0) { why = "a chunk is not at the store, or not the one the index names"; break; }
+        total += got;
+    }
+    if (fd >= 0) close(fd);
+    if (!why && total != (size_t)jn->valuedouble) why = "its chunks do not add up to its size";
+    if (!why) why = node_snapshot_open_file(node, p->height, zSealed, total, p->zImage, &imgLen);
+    if (zSealed) unlink(zSealed);
+    sqlite3_free(zSealed);
+    if (why) return why;
+    /* the image's header and trailer: every page, but the lock-byte page within the file (#363) - in a later part the
+    ** changed ones - at the root the index names */
+    nHead = imgLen < sizeof head ? (size_t)imgLen : sizeof head; nTail = imgLen < sizeof tail ? (size_t)imgLen : sizeof tail;
+    p->fd = open(p->zImage, O_RDONLY | O_CLOEXEC);
+    if (p->fd < 0 || read_full(p->fd, head, nHead, 0) != 0 || read_full(p->fd, tail, nTail, imgLen - nTail) != 0
+        || !(p->pb = hpplite_pagebatch_decode_ends(head, nHead, tail, nTail, imgLen, &p->recOff)))
+        return "it is not a page image";
+    p->pb->zName = NULL;                                /* it pointed into tail */
+    if (p->pb->bMore || memcmp(p->pb->root, p->root, 32) != 0
+        || (i == 0 ? p->pb->nPages + (hpplite_lock_page((int)p->pb->pageSize) <= p->pb->commitSize) != p->pb->commitSize : p->pb->nPages > p->pb->commitSize))
+        return "its image is not the anchored state";
+    /* applied as the pieces of one commit are (#152): one lock over them, the root compared once the last is in */
+    p->pb->piece = n > 1 ? (unsigned)i + 1 : 0;
+    p->pb->bMore = i + 1 < n;
+    return NULL;
+}
+
 /* `which`: 0 the latest snapshot, 1 the oldest still kept, 2 the newest at or before the stop */
 static int node_start_from_snapshot_at(HppliteNode *node, uint64_t lastBatch, int which, int adopting) {
     HppliteCtx *ctx = node->ctx;
-    cJSON *m, *ix = NULL, *chunks = NULL, *c;
+    cJSON *m, *ix = NULL, *parts = NULL;
     uint64_t h = 0;
     int64_t at = 0;
     char zIndex[64];
-    uint8_t *text = NULL;
-    size_t n = 0, total = 0, want = 0, recOff = 0;
-    char *zSealed = NULL, *zImage = NULL;
-    uint64_t imgLen = 0;
-    int fdImg = -1;
-    HpplitePageBatch *pb = NULL;
-    const char *zDb = sqlite3_db_filename(node->db, "main");
+    SnapPart aPart[SNAP_PARTS_MAX];
+    int nPart = 1, i;
     unsigned char root[32], chain[32], block[32], ixSha[32];
     HppliteRange r;
     HppliteBatch *batch = NULL;
@@ -2945,20 +3190,33 @@ static int node_start_from_snapshot_at(HppliteNode *node, uint64_t lastBatch, in
     if (node->syncAtMs && (uint64_t)at * 1000 > node->syncAtMs) { node->snapshotPastStop = h; return 0; }  /* ...or a time before it was made (#205) */
 chosen:
     memset(&r, 0, sizeof r);
+    memset(aPart, 0, sizeof aPart);
+    for (i = 0; i < SNAP_PARTS_MAX; i++) aPart[i].fd = -1;
     ix = node_snapshot_index(node, zIndex, ixSha);
     if (!ix) why = "its index is not at the store, or not the one the anchor named";
     else {
         const cJSON *jh = cJSON_GetObjectItemCaseSensitive(ix, "height"), *jr = cJSON_GetObjectItemCaseSensitive(ix, "root"),
-                    *jc = cJSON_GetObjectItemCaseSensitive(ix, "chain"), *jb = cJSON_GetObjectItemCaseSensitive(ix, "block"),
-                    *jn = cJSON_GetObjectItemCaseSensitive(ix, "bytes");
-        chunks = cJSON_GetObjectItemCaseSensitive(ix, "chunks");
-        if (!cJSON_IsNumber(jh) || (uint64_t)jh->valuedouble != h || !cJSON_IsString(jr) || !cJSON_IsString(jc) || !cJSON_IsString(jb) || !cJSON_IsNumber(jn) || !cJSON_IsArray(chunks)
+                    *jc = cJSON_GetObjectItemCaseSensitive(ix, "chain"), *jb = cJSON_GetObjectItemCaseSensitive(ix, "block");
+        parts = cJSON_GetObjectItemCaseSensitive(ix, "parts");
+        if (!cJSON_IsNumber(jh) || (uint64_t)jh->valuedouble != h || !cJSON_IsString(jr) || !cJSON_IsString(jc) || !cJSON_IsString(jb)
             || !json_hex32(jr, root) || !json_hex32(jc, chain) || !json_hex32(jb, block))
             why = "its index is malformed";
+        else if (!parts) { aPart[0].height = h; memcpy(aPart[0].root, root, 32); }                     /* one full copy, its chunks at the top */
+        else if (!cJSON_IsArray(parts) || (nPart = cJSON_GetArraySize(parts)) < 1 || nPart > SNAP_PARTS_MAX) { why = "its index is malformed"; nPart = 0; }
+        else {
+            /* a full copy and what changed since (#450), in order, the last at the snapshot's own height and root */
+            for (i = 0; i < nPart && !why; i++) {
+                const cJSON *p = cJSON_GetArrayItem(parts, i), *ph = cJSON_GetObjectItemCaseSensitive(p, "height");
+                if (!cJSON_IsNumber(ph) || ph->valuedouble < 1 || !json_hex32(cJSON_GetObjectItemCaseSensitive(p, "root"), aPart[i].root)
+                    || (i && (uint64_t)ph->valuedouble <= aPart[i - 1].height)) why = "its index is malformed";
+                else aPart[i].height = (uint64_t)ph->valuedouble;
+            }
+            if (!why && (aPart[nPart - 1].height != h || memcmp(aPart[nPart - 1].root, root, 32) != 0)) why = "its last part is not at its height and root";
+        }
+        if (why) {}
         else if (hpplite_l1_get_range(node->l1, h, &r) != 0 || r.toHeight != h) why = "no range commitment ends at its height";
         else if (memcmp(r.stateRoot, root, 32) != 0) why = "its root is not the one the chain anchored there";
         else if (memcmp(r.chainHashAfter, chain, 32) != 0) why = "its chain hash is not the one the chain anchored there";
-        if (cJSON_IsNumber(jn)) want = (size_t)jn->valuedouble;
     }
     hpplite_l1_range_clear(&r);
     if (!why && adopting) {
@@ -2976,53 +3234,15 @@ chosen:
                         "the snapshot's pages are not read, the file is left\n", (unsigned long long)h);
         return 1;
     }
-    if (!why) {
-        /* the chunks to a file beside the database, one in memory at a time (#364), each checked by its sha-256 */
-        int fd;
-        zSealed = sqlite3_mprintf("%s-hpplite-snapshot", zDb);
-        zImage = sqlite3_mprintf("%s-hpplite-image", zDb);
-        fd = zSealed && zImage ? open(zSealed, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600) : -1;
-        if (fd < 0) why = "its chunks could not be kept on disk";
-        cJSON_ArrayForEach(c, chunks) {
-            const cJSON *ref = cJSON_GetObjectItemCaseSensitive(c, "ref"), *sha = cJSON_GetObjectItemCaseSensitive(c, "sha256");
-            unsigned char d[32];
-            SnapChunk sc;
-            unsigned char got[32];
-            if (why) break;
-            memset(&sc, 0, sizeof sc);
-            sc.f.fd = fd; sc.f.off = total;
-            hpplite_sha256_init(&sc.sha);
-            n = 0;
-            if (!cJSON_IsString(ref) || !json_hex32(sha, d) || hpplite_store_get_to(node->store, ref->valuestring, snap_chunk_out, &sc, &n) != 0 || sc.failed)
-                { why = sc.failed ? "its chunks could not be kept on disk" : "a chunk is not at the store, or not the one the index names"; break; }
-            hpplite_sha256_final(&sc.sha, got);
-            if (memcmp(got, d, 32) != 0) { why = "a chunk is not at the store, or not the one the index names"; break; }
-            total += n;
-        }
-        if (fd >= 0) close(fd);
-        if (!why && total != want) why = "its chunks do not add up to its size";
-    }
-    if (!why) why = node_snapshot_open_file(node, h, zSealed, total, zImage, &imgLen);
-    if (zSealed) unlink(zSealed);
-    if (!why) {
-        /* the image's header and trailer: every page, but the lock-byte page within the file (#363), at the anchored root */
-        uint8_t head[64], tail[PB_TAIL_MAX];
-        size_t nHead = imgLen < sizeof head ? (size_t)imgLen : sizeof head, nTail = imgLen < sizeof tail ? (size_t)imgLen : sizeof tail;
-        fdImg = open(zImage, O_RDONLY | O_CLOEXEC);
-        if (fdImg < 0 || read_full(fdImg, head, nHead, 0) != 0 || read_full(fdImg, tail, nTail, imgLen - nTail) != 0
-            || !(pb = hpplite_pagebatch_decode_ends(head, nHead, tail, nTail, imgLen, &recOff)))
-            why = "it is not a page image";
-        else if (pb->nPages + (hpplite_lock_page((int)pb->pageSize) <= pb->commitSize) != pb->commitSize || pb->bMore || memcmp(pb->root, root, 32) != 0)
-            why = "its image is not the anchored state";
-        if (pb) pb->zName = NULL;                            /* it pointed into tail */
+    /* every part read and checked before anything is written */
+    for (i = 0; i < nPart && !why; i++) {
+        why = node_snapshot_part(node, parts ? cJSON_GetArrayItem(parts, i) : ix, i, nPart, &aPart[i]);
+        if (!why && aPart[i].pb->pageSize != aPart[0].pb->pageSize) why = "its parts differ in page size";
     }
     cJSON_Delete(ix);
     if (!why && !(batch = sqlite3_malloc64(sizeof(*batch)))) why = "out of memory";
     if (why) {
-        hpplite_pagebatch_free(pb);
-        if (fdImg >= 0) close(fdImg);
-        if (zImage) unlink(zImage);
-        sqlite3_free(zSealed); sqlite3_free(zImage);
+        for (i = 0; i < nPart; i++) snap_part_free(&aPart[i]);
         fprintf(stderr, "hpplite: the snapshot at height %llu is not used (%s): replaying from batch 1\n", (unsigned long long)h, why);
         return 0;
     }
@@ -3030,16 +3250,19 @@ chosen:
     batch->height = h; batch->bPages = 1;
     node->snapApply = 1; memcpy(node->snapChain, chain, 32); memcpy(node->snapBlock, block, 32);
     {
-        PageSrc src;
-        int arc;
-        memset(&src, 0, sizeof src);
-        src.xNext = pagesrc_file; src.fd = fdImg; src.off = (sqlite3_int64)recOff; src.pageSize = pb->pageSize;
-        src.buf = malloc(PAGESRC_RECS * (6 + (size_t)pb->pageSize));
-        arc = src.buf ? node_apply_pagesrc(node, batch, pb, &src) : (hpplite_pagebatch_free(pb), SQLITE_NOMEM);   /* it frees pb */
-        free(src.buf);
-        close(fdImg);
-        unlink(zImage);
-        sqlite3_free(zSealed); sqlite3_free(zImage);
+        unsigned char *buf = malloc(PAGESRC_RECS * (6 + (size_t)aPart[0].pb->pageSize));
+        int arc = buf ? SQLITE_OK : SQLITE_NOMEM;
+        for (i = 0; i < nPart && arc == SQLITE_OK; i++) {
+            PageSrc src;
+            HpplitePageBatch *pb = aPart[i].pb;
+            memset(&src, 0, sizeof src);
+            src.xNext = pagesrc_file; src.fd = aPart[i].fd; src.off = (sqlite3_int64)aPart[i].recOff; src.pageSize = pb->pageSize;
+            src.buf = buf;
+            aPart[i].pb = NULL;                         /* node_apply_pagesrc frees it */
+            arc = node_apply_pagesrc(node, batch, pb, &src);
+        }
+        free(buf);
+        for (i = 0; i < nPart; i++) snap_part_free(&aPart[i]);
         node->snapApply = 0;
         hpplite_batch_free(batch);
         if (arc != SQLITE_OK) return -1;
@@ -3179,9 +3402,13 @@ static int node_anchor_once(HppliteNode *node) {
         if (trc != SQLITE_OK) hpplite_error(ctx, "anchor: batches %llu-%llu are anchored but their rows could not be cleared (rc=%d); cleared at the next anchor", (unsigned long long)from, (unsigned long long)to, trc);
         node->anchoredHeight = to;
         /* one made at this anchor is at its height, one carried forward is below it (#448) */
-        if (node->snapHeight == to)
-            fprintf(stderr, "hpplite: snapshot at height %llu: %llu bytes, in the anchor of batches %llu-%llu\n",
-                    (unsigned long long)to, (unsigned long long)node->snapBytes, (unsigned long long)from, (unsigned long long)to);
+        if (node->snapHeight == to) {
+            char zOn[80] = "";
+            if (node->snapBase != to) snprintf(zOn, sizeof zOn, ", the changes since the full copy at height %llu", (unsigned long long)node->snapBase);
+            fprintf(stderr, "hpplite: snapshot at height %llu: %llu bytes%s, in the anchor of batches %llu-%llu\n",
+                    (unsigned long long)to, (unsigned long long)node->snapBytes, zOn, (unsigned long long)from, (unsigned long long)to);
+            if (node->snapBase == to && node->snapFull && node->snapFullHeight == to) node_base_save(node, root);     /* the next is made on it (#450) */
+        }
         /* a rebuild replays all past the last snapshot (#447); known once the last anchor's manifest was read */
         if (node->config.snapshotIntervalMs <= 0 && node->snapLooked && !node->warnedLongLog && to - node->snapHeight >= node->longLog) {
             if (node->snapHeight)
@@ -3211,14 +3438,15 @@ static int node_anchor_once(HppliteNode *node) {
 }
 
 static int node_anchor(HppliteNode *node) {
-    uint64_t was = node->snapHeight;
+    uint64_t was = node->snapHeight, wasBase = node->snapBase;
     char wasIndex[64];
-    unsigned char wasSha[32];
+    unsigned char wasSha[32], wasBaseSha[32];
     int64_t wasAt = node->snapAt;
     int rc, wasN = node->nEarlier, wasLooked = node->snapLooked;
     HppliteSnapRef *wasEarlier = wasN ? malloc((size_t)wasN * sizeof *wasEarlier) : NULL;
     snprintf(wasIndex, sizeof wasIndex, "%s", node->snapIndex);
     memcpy(wasSha, node->snapIndexSha, 32);
+    memcpy(wasBaseSha, node->snapBaseSha, 32);
     if (wasEarlier) memcpy(wasEarlier, node->aEarlier, (size_t)wasN * sizeof *wasEarlier);
     rc = node_anchor_once(node);
     if (rc == 1) {
@@ -3239,9 +3467,11 @@ static int node_anchor(HppliteNode *node) {
             snprintf(node->spare.index, sizeof node->spare.index, "%s", node->snapIndex);
             memcpy(node->spare.sha, node->snapIndexSha, 32);
             node->spare.at = node->snapAt;
+            node->spare.base = node->snapBase;
             memcpy(node->spareRoot, node->snapRoot, 32);
             node->snapHeight = was; snprintf(node->snapIndex, sizeof node->snapIndex, "%s", wasIndex); node->snapAt = wasAt; memcpy(node->snapIndexSha, wasSha, 32);
         }
+        node->snapBase = wasBase; memcpy(node->snapBaseSha, wasBaseSha, 32);
         /* the first anchor of a process reads the previous manifest inside node_anchor_once: what was saved above is
         ** "nothing known", and a restart whose first anchor the chain refused forgot the snapshot kept (#259) - the
         ** retry reads the manifest again */

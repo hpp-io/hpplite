@@ -1,8 +1,9 @@
 /*
 ** A snapshot's time and memory (#233): a database of --mb megabytes of random rows (incompressible: deflate's worst
 ** case), written through a node into a local reference store, then one anchor with snapshot= on - the snapshot is
-** built at it. Prints the anchor's wall time and the process's peak RSS before and after it; then a replica started
-** from that snapshot, its time and its peak. Numbers go to doc/performance.md.
+** built at it. Prints the anchor's wall time and the process's peak RSS before and after it; then one row in a hundred
+** changed and the next anchor's snapshot, of the pages changed since (#450); then a replica started from the two.
+** Numbers go to doc/performance.md.
 **
 **   snapshot_bench --mb 200 --store operators/store [--dir /tmp/hpplite_snapbench]
 */
@@ -102,6 +103,26 @@ int main(int argc, char **argv) {
     printf("anchor with the snapshot: height %llu, snapshot_height %lld, %.1f s wall, %.1f s CPU (the node's own work); peak RSS after %.0f MB (+%.0f MB)\n",
            (unsigned long long)h, (long long)scalar(w->db, "SELECT snapshot_height FROM hpplite_status"), took, cpu, after, after - before);
     fflush(stdout);
+    printf("the full copy: %llu bytes put\n", (unsigned long long)w->snapBytes);
+    hpplite_node_exec(w, "UPDATE t SET v = randomblob(4000) WHERE id % 100 = 0", NULL);
+    if (hpplite_node_flush_batch(w) < 1) fprintf(stderr, "flush: %s\n", w->ctx->zLastError);
+    w->snapAt -= 3600;                                      /* an hour later */
+    before = peak_mb(); t0 = now_s(); c0 = cpu_s();
+    h = hpplite_node_anchor(w);
+    took = now_s() - t0; cpu = cpu_s() - c0; after = peak_mb();
+    printf("anchor with the changes: height %llu, on the full copy at %llu, %llu bytes put, %.1f s wall, %.1f s CPU; peak RSS after %.0f MB (+%.0f MB)\n",
+           (unsigned long long)h, (unsigned long long)w->snapBase, (unsigned long long)w->snapBytes, took, cpu, after, after - before);
+    fflush(stdout);
+    {
+        TestNodeOpts ro = { .storeUrl = url, .nodeId = "snapbench_r", .privkey = kseq, .verifyOnly = 1, .fromSnapshot = 1 };
+        snprintf(path, sizeof path, "%s/r.db", dir);
+        before = after; t0 = now_s(); c0 = cpu_s();
+        HppliteNode *r = test_open_node(path, l1, &ro);
+        took = now_s() - t0; cpu = cpu_s() - c0; after = peak_mb();
+        printf("a replica from the two: %s, %.1f s wall, %.1f s CPU; peak RSS after %.0f MB (+%.0f MB)\n",
+               r && scalar(r->db, "SELECT snapshot_height FROM hpplite_status") == (long long)h ? "at the snapshot" : "NOT at the snapshot", took, cpu, after, after - before);
+        if (r) { r->l1 = NULL; hpplite_node_destroy(r); }
+    }
     w->ownsL1 = 0;
     hpplite_node_destroy(w);
     hpplite_l1_disconnect(l1);

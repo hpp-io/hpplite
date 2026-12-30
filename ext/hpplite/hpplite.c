@@ -84,7 +84,8 @@ static const char *HPPLITE_SCHEMA =
   "  height INTEGER PRIMARY KEY,"
   "  idx TEXT NOT NULL,"           /* the index's CID at the store */
   "  sha BLOB NOT NULL,"           /* ...and its sha-256 */
-  "  at INTEGER NOT NULL"          /* when it was made (seconds) */
+  "  at INTEGER NOT NULL,"         /* when it was made (seconds) */
+  "  base INTEGER NOT NULL DEFAULT 0"  /* the full copy it is made on (#450): its own height, or 0 in a row from before, when it is one; -1 not known */
   ");"
   "CREATE TABLE IF NOT EXISTS _hpplite_pending("
   "  id INTEGER PRIMARY KEY,"
@@ -237,7 +238,7 @@ static int bookkeepingIsCurrent(sqlite3 *db) {
     "   AND (SELECT count(*) FROM pragma_table_info('_hpplite_carry') WHERE name IN ('now','frag')) = 2"
     "   AND EXISTS(SELECT 1 FROM pragma_table_info('_hpplite_posted'))"
     "   AND (SELECT count(*) FROM pragma_table_info('_hpplite_unanchored') WHERE name IN ('time_ms','bytes')) = 2"
-    "   AND EXISTS(SELECT 1 FROM pragma_table_info('_hpplite_snapshots'))"
+    "   AND EXISTS(SELECT 1 FROM pragma_table_info('_hpplite_snapshots') WHERE name = 'base')"
     "   AND EXISTS(SELECT 1 FROM pragma_table_info('_hpplite_readers'))"
     "   AND EXISTS(SELECT 1 FROM _hpplite_meta WHERE id = 1)";
   sqlite3_stmt *q = NULL;
@@ -393,6 +394,8 @@ int hpplite_init_pages(sqlite3 *db, sqlite3 *bkDb, HppliteCtx **ppCtx) {
     rc = addColumnIfMissing(pCtx, bkDb, "_hpplite_unanchored", "time_ms");
     if (rc == SQLITE_OK) rc = addColumnIfMissing(pCtx, bkDb, "_hpplite_unanchored", "bytes");
     if (rc != SQLITE_OK) { gInitError = "cannot add the batches' time and bytes to the sidecar's bookkeeping"; sqlite3_free(pCtx); return rc; }
+    rc = addColumnIfMissing(pCtx, bkDb, "_hpplite_snapshots", "base");       /* before snapshots in parts (#450): each a full copy */
+    if (rc != SQLITE_OK) { gInitError = "cannot add the snapshots' full copy to the sidecar's bookkeeping"; sqlite3_free(pCtx); return rc; }
   }
   {
     /* the in-flight batch (a submit the process may not survive) */

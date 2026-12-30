@@ -24,6 +24,8 @@ int hpplite_pageroot_set(HpplitePageRoot *pr, unsigned pgno, const unsigned char
 /* the file is nPages long: pages beyond are gone */
 int hpplite_pageroot_truncate(HpplitePageRoot *pr, unsigned nPages);
 unsigned hpplite_pageroot_pages(const HpplitePageRoot *pr);
+/* the pages' hashes, 32 bytes each, page 1's first (#450); NULL: no pages */
+const unsigned char *hpplite_pageroot_leaves(const HpplitePageRoot *pr);
 /* SHA-256 over (page size, page count, the Merkle root): what a batch's trailer carries */
 void hpplite_pageroot_get(const HpplitePageRoot *pr, unsigned char out[32]);
 /* the rolling CRC64 (XOR of the pages' CRC64s), kept beside the root */

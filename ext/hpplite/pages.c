@@ -108,6 +108,7 @@ int hpplite_pageroot_truncate(HpplitePageRoot *pr, unsigned nPages) {
   return SQLITE_OK;
 }
 unsigned hpplite_pageroot_pages(const HpplitePageRoot *pr) { return pr ? pr->nPages : 0; }
+const unsigned char *hpplite_pageroot_leaves(const HpplitePageRoot *pr) { return pr && pr->aNode && pr->nPages ? NODE(pr, pr->cap) : NULL; }
 uint64_t hpplite_pageroot_crc(const HpplitePageRoot *pr) { (void)pr; return 0; }   /* no rolling checksum: the root is the integrity (#146) */
 
 void hpplite_pageroot_get(const HpplitePageRoot *pr, unsigned char out[32]) {

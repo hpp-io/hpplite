@@ -422,16 +422,30 @@ void hpplite_pagemode_root(HpplitePageMode *pm, unsigned char out[32]) { hpplite
 
 static uint64_t now_ms(void) { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); return (uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000; }
 
-/* the image's batch, its pages not yet read: every page of the file but the lock-byte page (#363), each posted */
-static int image_batch(HpplitePageMode *pm, HpplitePageBatch *b, unsigned *pLock) {
+const unsigned char *hpplite_pagemode_leaves(HpplitePageMode *pm, unsigned *pn) {
+  *pn = pm ? hpplite_pageroot_pages(pm->pRoot) : 0;
+  return pm ? hpplite_pageroot_leaves(pm->pRoot) : NULL;
+}
+
+/* does page i differ from the base an image is made on (#450)? */
+static int image_has(const unsigned char *aLeaf, unsigned i, const unsigned char *aBase, unsigned nBase) {
+  return !aBase || i > nBase || memcmp(aLeaf + (size_t)(i - 1) * 32, aBase + (size_t)(i - 1) * 32, 32) != 0;
+}
+
+/* the image's batch, its pages not yet read: every page of the file but the lock-byte page (#363), each posted; on a
+** base (#450), those that differ from it */
+static int image_batch(HpplitePageMode *pm, const unsigned char *aBase, unsigned nBase, HpplitePageBatch *b, unsigned *pLock) {
+  const unsigned char *aLeaf;
   unsigned i, n, lock, nRec = 0;
   if (!pm || !pm->pRoot || pm->pageSize <= 0 || pm->pBuilding) return SQLITE_MISUSE;
   n = pm->sizeThen;
   lock = hpplite_lock_page(pm->pageSize);
+  aLeaf = hpplite_pageroot_leaves(pm->pRoot);
+  if (aBase && (!aLeaf || hpplite_pageroot_pages(pm->pRoot) != n)) return SQLITE_MISUSE;
   for (i = 1; i <= n; i++) {
     if (i == lock) continue;
     if (!prevHas(pm, i)) return SQLITE_BUSY;                    /* a whole file queued, not yet finalized */
-    nRec++;
+    if (image_has(aLeaf, i, aBase, nBase)) nRec++;
   }
   memset(b, 0, sizeof(*b));
   b->pageSize = (unsigned)pm->pageSize; b->commitSize = n;
@@ -443,23 +457,25 @@ static int image_batch(HpplitePageMode *pm, HpplitePageBatch *b, unsigned *pLock
   return SQLITE_OK;
 }
 
-int hpplite_pagemode_image_begin(HpplitePageMode *pm, uint64_t *pLen, unsigned char root[32]) {
+int hpplite_pagemode_image_begin(HpplitePageMode *pm, const unsigned char *aBase, unsigned nBase, uint64_t *pLen, unsigned *pnPages, unsigned char root[32]) {
   HpplitePageBatch b;
   unsigned lock;
-  int rc = image_batch(pm, &b, &lock);
+  int rc = image_batch(pm, aBase, nBase, &b, &lock);
   if (rc != SQLITE_OK) return rc;
+  *pnPages = b.nPages;
   *pLen = (uint64_t)hpplite_pagebatch_size(&b);
   memcpy(root, b.root, 32);
   return SQLITE_OK;
 }
 
 #define IMAGE_RECS 64                                           /* records read from the posted file at a time */
-int hpplite_pagemode_image_stream(HpplitePageMode *pm, int (*xOut)(void *, const unsigned char *, size_t), void *pArg) {
+int hpplite_pagemode_image_stream(HpplitePageMode *pm, const unsigned char *aBase, unsigned nBase, int (*xOut)(void *, const unsigned char *, size_t), void *pArg) {
   HpplitePageBatch b;
   unsigned lock, i;
   size_t ps, rec, o, cap;
   unsigned char *buf;
-  int rc = image_batch(pm, &b, &lock);
+  const unsigned char *aLeaf = hpplite_pageroot_leaves(pm ? pm->pRoot : NULL);
+  int rc = image_batch(pm, aBase, nBase, &b, &lock);
   if (rc != SQLITE_OK) return rc;
   ps = (size_t)pm->pageSize; rec = 6 + ps; cap = IMAGE_RECS * rec;
   buf = sqlite3_malloc64(cap);
@@ -468,7 +484,7 @@ int hpplite_pagemode_image_stream(HpplitePageMode *pm, int (*xOut)(void *, const
   if (xOut(pArg, buf, o) != 0) { sqlite3_free(buf); return SQLITE_ABORT; }
   o = 0;
   for (i = 1; i <= b.commitSize; i++) {
-    if (i == lock) continue;
+    if (i == lock || !image_has(aLeaf, i, aBase, nBase)) continue;
     o += hpplite_pagebatch_rec(i, HPPLITE_PAGE_FULL, buf + o);
     if (!prevRead(pm, i, buf + o)) { sqlite3_free(buf); return SQLITE_IOERR; }
     o += ps;
